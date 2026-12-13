@@ -23,6 +23,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/soc/samsung/exynos-pmu.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic_helper.h>
@@ -462,6 +463,7 @@ static void decon_pipe_disable(struct drm_simple_display_pipe *pipe)
 	wmb();
 	decon_scanout(dk, dk->boot_base, dk->boot_in_con, dk->boot_src_size);
 	decon_trig_kick(dk, 2);
+	exynos9820_sleep_defer_ms(2500);
 }
 
 static int decon_pipe_enable_vblank(struct drm_simple_display_pipe *pipe)

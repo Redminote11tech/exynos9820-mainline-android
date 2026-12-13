@@ -2066,6 +2066,7 @@ static int max77705_usbc_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	u->dev = dev;
+	i2c_set_clientdata(client, u);
 	mutex_init(&u->lock);
 	spin_lock_init(&u->ev_lock);
 	init_completion(&u->cmd_done);
@@ -2218,6 +2219,25 @@ err_put_connector:
 	return ret;
 }
 
+static int max77705_usbc_resume(struct device *dev)
+{
+	struct max77705_usbc *u = dev_get_drvdata(dev);
+
+	if (!u)
+		return 0;
+
+	guard(mutex)(&u->lock);
+	if (u->partner && u->data_role == TYPEC_DEVICE) {
+		if (max77705_usbc_cmd_byte(u, MAX77705_OP_CTRL1_W,
+					   MAX77705_MUIC_COM_USB))
+			dev_warn(u->dev, "resume: cannot route D+/D- to USB\n");
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(max77705_usbc_pm_ops, NULL,
+				max77705_usbc_resume);
+
 static const struct of_device_id max77705_usbc_of_match[] = {
 	{ .compatible = "maxim,max77705-usbc" },
 	{ }
@@ -2228,6 +2248,7 @@ static struct i2c_driver max77705_usbc_driver = {
 	.driver = {
 		.name = "max77705-usbc",
 		.of_match_table = max77705_usbc_of_match,
+		.pm = pm_sleep_ptr(&max77705_usbc_pm_ops),
 	},
 	.probe = max77705_usbc_probe,
 };

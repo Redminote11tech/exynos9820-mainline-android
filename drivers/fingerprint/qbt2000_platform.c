@@ -9,6 +9,7 @@
 
 int qbt2000_set_clk(struct qbt2000_drvdata *drvdata, bool onoff)
 {
+	static bool clks_prepared;
 	int rc = 0;
 
 	if (drvdata->enabled_clk == onoff)
@@ -20,13 +21,22 @@ int qbt2000_set_clk(struct qbt2000_drvdata *drvdata, bool onoff)
 	}
 
 	if (onoff) {
-		rc = clk_prepare_enable(drvdata->fp_spi_pclk);
-		if (rc)
-			return rc;
-		rc = clk_prepare_enable(drvdata->fp_spi_sclk);
-		if (rc) {
-			clk_disable_unprepare(drvdata->fp_spi_pclk);
-			return rc;
+		/*
+		 * Downstream uses HWACG_VCLK (USI00_USI_QCH) + DIV so USI00's
+		 * raw GOUT bits stay enabled under CMU_PERIC0 Q-channel auto-gating.
+		 * Manually gating 0x1040206c/0x10402070 off deadlocks EL3/APM
+		 * inside PSCI_SYSTEM_SLEEP_STATE after Secure SPI1 is used.
+		 */
+		if (!clks_prepared) {
+			rc = clk_prepare_enable(drvdata->fp_spi_pclk);
+			if (rc)
+				return rc;
+			rc = clk_prepare_enable(drvdata->fp_spi_sclk);
+			if (rc) {
+				clk_disable_unprepare(drvdata->fp_spi_pclk);
+				return rc;
+			}
+			clks_prepared = true;
 		}
 		if (drvdata->spi_speed > 0 &&
 		    clk_get_rate(drvdata->fp_spi_sclk) != (unsigned long)drvdata->spi_speed * 4)
@@ -35,8 +45,6 @@ int qbt2000_set_clk(struct qbt2000_drvdata *drvdata, bool onoff)
 			__pm_stay_awake(drvdata->fp_spi_lock);
 		drvdata->enabled_clk = true;
 	} else {
-		clk_disable_unprepare(drvdata->fp_spi_sclk);
-		clk_disable_unprepare(drvdata->fp_spi_pclk);
 		if (drvdata->fp_spi_lock)
 			__pm_relax(drvdata->fp_spi_lock);
 		drvdata->enabled_clk = false;

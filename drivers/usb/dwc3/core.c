@@ -2775,9 +2775,12 @@ int dwc3_pm_prepare(struct dwc3 *dwc)
 	/*
 	 * Indicate to the PM core that it may safely leave the device in
 	 * runtime suspend if runtime-suspended already in device mode.
+	 * Skip direct-complete when the gadget is soft-connected so
+	 * dwc3_pm_resume() always re-inits and re-enumerates after deep sleep.
 	 */
 	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_DEVICE &&
 	    pm_runtime_suspended(dev) &&
+	    !dwc->softconnect &&
 	    !dev_pinctrl(dev))
 		return 1;
 

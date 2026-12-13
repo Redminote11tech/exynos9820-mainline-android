@@ -48,8 +48,11 @@
 #define PMU_CPU_INFORM0			0x0860
 #define CPU_INFORM_SLEEP		4
 #define PMU_CLUSTER0_CPU0_INT_EN	0x1044
+#define PMU_AUD_STATUS			0x1904
 #define PMU_DPU_STATUS			0x1e04
 #define PMU_G3D_STATUS			0x2104
+#define PMU_G2D_STATUS			0x2304
+#define PMU_MFC_STATUS			0x2604
 #define PMU_CP_INT_EN			0x3044
 
 /* EL3 TZPC save/restore SMC (matches drivers/pmdomain/samsung/exynos-pm-domains.c) */
@@ -85,6 +88,7 @@
 /* EINT_WAKEUP_MASK bits: 8 * the bank (gpa0..gpa3) + the pin */
 #define EINT_GPA0_1_PMIC		BIT(1)	/* s2mps19: its RTC alarm */
 #define EINT_GPA0_7_WLAN_HOST_WAKE	BIT(7)	/* bcm4375: OOB WLAN_HOST_WAKE */
+#define EINT_GPA1_0_TOUCH		BIT(8)	/* s6sy761: LPM double-tap wakeup */
 #define EINT_GPA2_4_POWER_KEY		BIT(20)
 
 /* The firmware's own record of its sleeps, in the APM's SRAM (stock exynos-flexpmu-dbg) */
@@ -128,9 +132,9 @@ module_param(llc_ctl, int, 0644);
 MODULE_PARM_DESC(llc_ctl, "SCI LLC ACPM ch10 control before sleep: 0 untouched, 1 disable LLC, 2 flush LLC");
 
 /* What may wake it. EINT: the PMIC (its RTC alarm), BCM4375 WLAN_HOST_WAKE (so D3
- * firmware never times out waiting for Host Ready), and the power key. */
+ * firmware never times out waiting for Host Ready), S6SY761 touch LPM (DT2W), and the power key. */
 static uint eint_wake = EINT_GPA0_1_PMIC | EINT_GPA0_7_WLAN_HOST_WAKE |
-			EINT_GPA2_4_POWER_KEY;
+			EINT_GPA1_0_TOUCH | EINT_GPA2_4_POWER_KEY;
 module_param(eint_wake, uint, 0644);
 MODULE_PARM_DESC(eint_wake, "EINT 0..31 that wake the SoC (bit 8 * gpa bank + pin; 1 = wakes)");
 static uint wakeup_int_en = WAKEUP_EINT;
@@ -534,6 +538,8 @@ static int sleep_finisher(unsigned long state)
 			 pmu_read(PMU_WAKEUP2_STAT));
 		return -EAGAIN;
 	}
+	pr_notice("exynos9820-sleep: -> PSCI (clean %llu us)\n",
+		  div_u64(last.clean_ticks * USEC_PER_SEC, arch_timer_get_cntfrq()));
 	return psci_ops.cpu_suspend(state, __pa_symbol(cpu_resume));
 }
 
@@ -606,6 +612,13 @@ static int sleep_enter(suspend_state_t state)
 		return 0;
 	}
 
+	pr_notice("exynos9820-sleep: enter mode=%d dpu=%u g3d=%u mfc=%u g2d=%u aud=%u mif=%02x\n",
+		  m, !!(pmu_read(PMU_DPU_STATUS) & BIT(0)),
+		  !!(pmu_read(PMU_G3D_STATUS) & BIT(0)),
+		  !!(pmu_read(PMU_MFC_STATUS) & BIT(0)),
+		  !!(pmu_read(PMU_G2D_STATUS) & BIT(0)),
+		  !!(pmu_read(PMU_AUD_STATUS) & BIT(0)), last.mif_request[0]);
+	pmucal_lpm_handshake_init();
 	lpm_sleep();
 	early_wakeup_dpu_save();
 	tzpc_save();
@@ -621,6 +634,8 @@ static int sleep_enter(suspend_state_t state)
 	/* before anything reads WAKEUP_STAT back: exit clears the sources, not the status */
 	last.wakeup_stat = pmu_read(PMU_WAKEUP_STAT);
 	last.wakeup2_stat = pmu_read(PMU_WAKEUP2_STAT);
+	pr_notice("exynos9820-sleep: <- PSCI ret=%d wstat=%08x/%08x\n",
+		  ret, last.wakeup_stat, last.wakeup2_stat);
 	if (ret == 0)
 		exit_sleep();
 	else
@@ -630,7 +645,7 @@ static int sleep_enter(suspend_state_t state)
 	read_counters(1);
 	last.ret = ret;
 
-	pr_info("exynos9820-sleep: %s: ret %d, wakeup stat %08x/%08x, APSOC down %u->%u, MIF down %u->%u, early wake-ups %u->%u, MIF held by %02x, RAM cleaned in %llu us\n",
+	pr_notice("exynos9820-sleep: %s: ret %d, wakeup stat %08x/%08x, APSOC down %u->%u, MIF down %u->%u, early wake-ups %u->%u, MIF held by %02x, RAM cleaned in %llu us\n",
 		m == MODE_SLEEP ? "sleep" : "dry run", ret, last.wakeup_stat, last.wakeup2_stat,
 		last.apsoc_down[0], last.apsoc_down[1], last.mif_down[0], last.mif_down[1],
 		last.early_wakeup[0], last.early_wakeup[1], last.mif_request[1],

@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/samsung/exynos-pmu.h>
 
 /* commands */
 #define S6SY761_SENSE_ON		0x10
@@ -27,7 +28,11 @@
 #define S6SY761_READ_ONE_EVENT		0x60
 #define S6SY761_READ_ALL_EVENT		0x61
 #define S6SY761_CLEAR_EVENT_STACK	0x62
+#define S6SY761_SPONGE_WRITE_PARAM	0x91
+#define S6SY761_SPONGE_NOTIFY_PACKET	0x93
 #define S6SY761_APPLICATION_MODE	0xe4
+
+#define S6SY761_SPONGE_DOUBLETAP_WAKE	BIT(5)
 
 /* events */
 #define S6SY761_EVENT_INFO		0x02
@@ -61,6 +66,12 @@
 /* event id */
 #define S6SY761_EVENT_ID_COORDINATE	0x00
 #define S6SY761_EVENT_ID_STATUS		0x01
+#define S6SY761_EVENT_ID_GESTURE	0x02
+
+/* gesture codes & ids (Samsung S6SY761/Y771 SPONGE LPM) */
+#define S6SY761_GESTURE_CODE_DOUBLE_TAP		0x01
+#define S6SY761_GESTURE_ID_AOD			0x00
+#define S6SY761_GESTURE_ID_DOUBLETAP_WAKE	0x01
 
 /* status types */
 #define S6SY761_STATUS_ERR		0
@@ -99,6 +110,10 @@
 
 #define S6SY761_DEV_NAME	"s6sy761"
 
+static bool dt2w = true;
+module_param(dt2w, bool, 0644);
+MODULE_PARM_DESC(dt2w, "Enable hardware LPM double-tap-to-wake during suspend");
+
 enum s6sy761_regulators {
 	S6SY761_REGULATOR_VDD,
 	S6SY761_REGULATOR_AVDD,
@@ -124,6 +139,7 @@ struct s6sy761_data {
 	unsigned int max_y;
 	bool fod_down;
 	u8 fod_tid;
+	bool in_lpm;
 };
 
 /*
@@ -269,6 +285,26 @@ static void s6sy761_handle_events(struct s6sy761_data *sdata, u8 n_events)
 		case S6SY761_EVENT_ID_STATUS:
 			s6sy761_handle_status(sdata, event);
 			break;
+
+		case S6SY761_EVENT_ID_GESTURE: {
+			u8 stype = FIELD_GET(S6SY761_MASK_STATUS_TYPE, event[0]);
+			u8 gesture_id = event[1];
+
+			if (stype == S6SY761_GESTURE_CODE_DOUBLE_TAP &&
+			    (gesture_id == S6SY761_GESTURE_ID_DOUBLETAP_WAKE ||
+			     gesture_id == S6SY761_GESTURE_ID_AOD)) {
+				dev_notice(&sdata->client->dev,
+					   "double-tap wakeup (id=%u)\n",
+					   gesture_id);
+				input_report_key(sdata->input, KEY_WAKEUP, 1);
+				input_sync(sdata->input);
+				input_report_key(sdata->input, KEY_WAKEUP, 0);
+				input_sync(sdata->input);
+				pm_wakeup_event(&sdata->client->dev, 2000);
+				exynos9820_sleep_defer_ms(2500);
+			}
+			break;
+		}
 
 		default:
 			break;
@@ -521,6 +557,7 @@ static int s6sy761_probe(struct i2c_client *client)
 	input_set_abs_params(sdata->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
 	input_set_abs_params(sdata->input, ABS_MT_TOUCH_MINOR, 0, 255, 0, 0);
 	input_set_abs_params(sdata->input, ABS_MT_PRESSURE, 0, 255, 0, 0);
+	input_set_capability(sdata->input, EV_KEY, KEY_WAKEUP);
 
 	touchscreen_parse_properties(sdata->input, true, &sdata->prop);
 
@@ -547,6 +584,7 @@ static int s6sy761_probe(struct i2c_client *client)
 	if (err)
 		return err;
 
+	device_init_wakeup(&client->dev, true);
 	pm_runtime_enable(&client->dev);
 
 	return 0;
@@ -573,9 +611,67 @@ static int s6sy761_runtime_resume(struct device *dev)
 				S6SY761_APPLICATION_MODE, S6SY761_APP_NORMAL);
 }
 
+static int s6sy761_set_app_mode(struct s6sy761_data *sdata, u8 mode)
+{
+	int retry, ret;
+
+	for (retry = 0; retry < 3; retry++) {
+		ret = i2c_smbus_write_byte_data(sdata->client,
+						S6SY761_APPLICATION_MODE, mode);
+		if (ret < 0)
+			return ret;
+		msleep(30);
+		ret = i2c_smbus_read_byte_data(sdata->client,
+					       S6SY761_APPLICATION_MODE);
+		if (ret == mode)
+			return 0;
+	}
+	return -EIO;
+}
+
+static void s6sy761_release_all_fingers(struct s6sy761_data *sdata)
+{
+	unsigned int i;
+
+	for (i = 0; i < sdata->tx_channel; i++) {
+		input_mt_slot(sdata->input, i);
+		input_mt_report_slot_state(sdata->input, MT_TOOL_FINGER, false);
+	}
+	input_mt_report_pointer_emulation(sdata->input, true);
+	input_sync(sdata->input);
+	if (sdata->fod_down) {
+		sdata->fod_down = false;
+		qbt2000_fod_event(false);
+	}
+}
+
 static int s6sy761_suspend(struct device *dev)
 {
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+	u8 sponge[3] = { 0x00, 0x00, S6SY761_SPONGE_DOUBLETAP_WAKE };
+	int err;
+
+	sdata->in_lpm = false;
+
+	if (dt2w && device_may_wakeup(dev)) {
+		err = i2c_smbus_write_i2c_block_data(sdata->client,
+						     S6SY761_SPONGE_WRITE_PARAM,
+						     sizeof(sponge), sponge);
+		if (!err)
+			err = i2c_smbus_write_byte(sdata->client,
+						   S6SY761_SPONGE_NOTIFY_PACKET);
+		if (!err)
+			err = s6sy761_set_app_mode(sdata, S6SY761_APP_LOW_POWER);
+		if (!err) {
+			i2c_smbus_write_byte(sdata->client,
+					     S6SY761_CLEAR_EVENT_STACK);
+			s6sy761_release_all_fingers(sdata);
+			enable_irq_wake(sdata->client->irq);
+			sdata->in_lpm = true;
+			return 0;
+		}
+		dev_warn(dev, "LPM DT2W enter failed (%d), powering off\n", err);
+	}
 
 	s6sy761_power_off(sdata);
 
@@ -586,6 +682,28 @@ static int s6sy761_resume(struct device *dev)
 {
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
 	int err;
+
+	if (sdata->in_lpm) {
+		sdata->in_lpm = false;
+		disable_irq_wake(sdata->client->irq);
+
+		/* Drain any pending gesture wakeup event before leaving LPM */
+		s6sy761_irq_handler(sdata->client->irq, sdata);
+
+		err = s6sy761_set_app_mode(sdata, S6SY761_APP_NORMAL);
+		if (!err) {
+			mutex_lock(&sdata->input->mutex);
+			if (input_device_enabled(sdata->input))
+				err = i2c_smbus_write_byte(sdata->client,
+							   S6SY761_SENSE_ON);
+			mutex_unlock(&sdata->input->mutex);
+			if (!err)
+				return 0;
+		}
+		dev_warn(dev, "LPM exit failed (%d), power-cycling touch IC\n",
+			 err);
+		s6sy761_power_off(sdata);
+	}
 
 	err = s6sy761_power_on(sdata);
 	if (err)
