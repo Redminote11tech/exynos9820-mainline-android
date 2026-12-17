@@ -1117,6 +1117,9 @@ static void brcmf_pcie_intr_enable(struct brcmf_pciedev_info *devinfo)
 void brcmf_pcie_kick_on_timeout(struct device *dev)
 {
 	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	static struct brcmf_pciedev_info *stall_devinfo;
+	static u16 stall_rptr;
+	static unsigned int stall_count;
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_pcie_ringbuf *ctrl;
 	u32 mbint, mbmask;
@@ -1139,7 +1142,25 @@ void brcmf_pcie_kick_on_timeout(struct device *dev)
 	dev_warn_ratelimited(dev, "dcmd timeout: mbint=0x%08x mbmask=0x%08x ctrl r=%u w=%u\n",
 			     mbint, mbmask, rptr, wptr);
 	brcmf_pcie_bus_console_read(devinfo, true);
-	if (mbint && mbint != 0xffffffff) {
+	if (mbint == 0xffffffff) {
+		brcmf_pcie_set_gone(devinfo, "dcmd timeout link down");
+		return;
+	}
+	if (ctrl && rptr != wptr) {
+		if (stall_devinfo == devinfo && stall_rptr == rptr) {
+			stall_count++;
+		} else {
+			stall_devinfo = devinfo;
+			stall_rptr = rptr;
+			stall_count = 1;
+		}
+		if (stall_count >= 3) {
+			stall_count = 0;
+			brcmf_pcie_set_gone(devinfo, "dcmd ring stalled");
+			return;
+		}
+	}
+	if (mbint) {
 		brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxint, mbint);
 		brcmf_proto_msgbuf_rx_trigger(dev);
 		brcmf_pcie_intr_enable(devinfo);
