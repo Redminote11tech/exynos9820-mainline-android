@@ -1128,6 +1128,8 @@ static void usb_gadget_state_work(struct work_struct *work)
 		sysfs_notify(&udc->dev.kobj, NULL, "state");
 }
 
+static struct wakeup_source *usb_configured_ws;
+
 void usb_gadget_set_state(struct usb_gadget *gadget,
 		enum usb_device_state state)
 {
@@ -1138,6 +1140,16 @@ void usb_gadget_set_state(struct usb_gadget *gadget,
 	if (!gadget->teardown)
 		schedule_work(&gadget->work);
 	spin_unlock_irqrestore(&gadget->state_lock, flags);
+
+	if (usb_configured_ws) {
+		if (state == USB_STATE_CONFIGURED)
+			__pm_stay_awake(usb_configured_ws);
+		else if (state == USB_STATE_NOTATTACHED ||
+			 state == USB_STATE_ADDRESS ||
+			 state == USB_STATE_DEFAULT)
+			__pm_relax(usb_configured_ws);
+	}
+
 	trace_usb_gadget_set_state(gadget, 0);
 }
 EXPORT_SYMBOL_GPL(usb_gadget_set_state);
@@ -1939,12 +1951,16 @@ static int __init usb_udc_init(void)
 	rc = bus_register(&gadget_bus_type);
 	if (rc)
 		class_unregister(&udc_class);
+	else
+		usb_configured_ws = wakeup_source_register(NULL, "usb-gadget-configured");
 	return rc;
 }
 subsys_initcall(usb_udc_init);
 
 static void __exit usb_udc_exit(void)
 {
+	wakeup_source_unregister(usb_configured_ws);
+	usb_configured_ws = NULL;
 	bus_unregister(&gadget_bus_type);
 	class_unregister(&udc_class);
 }

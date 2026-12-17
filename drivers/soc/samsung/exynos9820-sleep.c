@@ -96,6 +96,7 @@ static inline unsigned long tz_iwservice_get_cpu_mask(void) { return 0; }
 #define EINT_GPA0_1_PMIC		BIT(1)	/* s2mps19: its RTC alarm */
 #define EINT_GPA0_7_WLAN_HOST_WAKE	BIT(7)	/* bcm4375: OOB WLAN_HOST_WAKE */
 #define EINT_GPA1_0_TOUCH		BIT(8)	/* s6sy761: LPM double-tap wakeup */
+#define EINT_GPA1_6_MAX77705		BIT(14)	/* max77705: USB-C / charger attach wakeup */
 #define EINT_GPA2_4_POWER_KEY		BIT(20)
 
 /* The firmware's own record of its sleeps, in the APM's SRAM (stock exynos-flexpmu-dbg) */
@@ -141,7 +142,8 @@ MODULE_PARM_DESC(llc_ctl, "SCI LLC ACPM ch10 control before sleep: 0 untouched, 
 /* What may wake it. EINT: the PMIC (its RTC alarm), BCM4375 WLAN_HOST_WAKE (so D3
  * firmware never times out waiting for Host Ready), S6SY761 touch LPM (DT2W), and the power key. */
 static uint eint_wake = EINT_GPA0_1_PMIC | EINT_GPA0_7_WLAN_HOST_WAKE |
-			EINT_GPA1_0_TOUCH | EINT_GPA2_4_POWER_KEY;
+			EINT_GPA1_0_TOUCH | EINT_GPA1_6_MAX77705 |
+			EINT_GPA2_4_POWER_KEY;
 module_param(eint_wake, uint, 0644);
 MODULE_PARM_DESC(eint_wake, "EINT 0..31 that wake the SoC (bit 8 * gpa bank + pin; 1 = wakes)");
 static uint wakeup_int_en = WAKEUP_EINT;

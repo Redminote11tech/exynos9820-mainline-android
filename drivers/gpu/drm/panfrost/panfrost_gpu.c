@@ -599,7 +599,8 @@ static void exynos9820_ensure_g3d_powered(struct panfrost_device *pfdev, bool do
 			u32 qch = readl_relaxed(exynos9820_cmu_g3d_base + 0x303c);
 			u32 drcg = readl_relaxed(exynos9820_sysreg_g3d_base + 0x0104);
 
-			if (qch != exynos9820_cmu_g3d_vals[8] || drcg != exynos9820_sysreg_g3d_drcg) {
+			if ((qch & ~BIT(2)) != (exynos9820_cmu_g3d_vals[8] & ~BIT(2)) ||
+			    drcg != exynos9820_sysreg_g3d_drcg) {
 				exynos9820_g3d_restore_cmu();
 				pr_notice("panfrost_exynos: restored CMU_G3D after sleep (qch 0x%x->0x%x drcg 0x%x->0x%x)\n",
 					  qch, exynos9820_cmu_g3d_vals[8],
