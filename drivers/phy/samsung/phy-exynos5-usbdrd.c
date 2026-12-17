@@ -203,6 +203,10 @@
 #define LINKCTRL_FORCE_RXELECIDLE		BIT(18)
 #define LINKCTRL_FORCE_PHYSTATUS		BIT(17)
 #define LINKCTRL_FORCE_PIPE_EN			BIT(16)
+#define LINKCTRL_DIS_QACT_LINKGATE		BIT(12)
+#define LINKCTRL_DIS_QACT_ID0			BIT(11)
+#define LINKCTRL_DIS_QACT_VBUS_VALID		BIT(10)
+#define LINKCTRL_DIS_QACT_BVALID		BIT(9)
 #define LINKCTRL_FORCE_QACT			BIT(8)
 #define LINKCTRL_BUS_FILTER_BYPASS		GENMASK(7, 4)
 
@@ -1634,9 +1638,14 @@ static int exynos850_usbdrd_phy_init(struct phy *phy)
 	if (ret)
 		return ret;
 
-	/* UTMI or PIPE3 specific init */
-	scoped_guard(mutex, &phy_drd->phy_mutex)
+	/*
+	 * Un-isolate PHY in PMU before UTMI/POR init and dwc3_core_soft_reset()
+	 * (matching exynosautov920_usbdrd_phy_init()).
+	 */
+	scoped_guard(mutex, &phy_drd->phy_mutex) {
+		inst->phy_cfg->phy_isol(inst, false);
 		inst->phy_cfg->phy_init(phy_drd);
+	}
 
 	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
 
@@ -1668,15 +1677,57 @@ static int exynos850_usbdrd_phy_exit(struct phy *phy)
 	reg |= HSP_TEST_SIDDQ;
 	writel(reg, regs_base + EXYNOS850_DRD_HSP_TEST);
 
-	/* Link reset */
-	reg = readl(regs_base + EXYNOS850_DRD_CLKRST);
-	reg |= CLKRST_LINK_SW_RST;
-	writel(reg, regs_base + EXYNOS850_DRD_CLKRST);
-	fsleep(10); /* required before doing POR=low */
-	reg &= ~CLKRST_LINK_SW_RST;
-	writel(reg, regs_base + EXYNOS850_DRD_CLKRST);
+	/*
+	 * Release Q-channel (matching downstream exynos_cal_usbphy_q_ch(0)):
+	 * clear FORCE_QACT and mask VBUS/BVALID/ID0/LINKGATE QACTIVE triggers
+	 * so BLK_FSYS0A Q-channel handshakes cleanly during SYS_SLEEP.
+	 */
+	reg = readl(regs_base + EXYNOS850_DRD_LINKCTRL);
+	reg &= ~LINKCTRL_FORCE_QACT;
+	reg |= LINKCTRL_DIS_QACT_BVALID | LINKCTRL_DIS_QACT_VBUS_VALID |
+	       LINKCTRL_DIS_QACT_ID0 | LINKCTRL_DIS_QACT_LINKGATE;
+	writel(reg, regs_base + EXYNOS850_DRD_LINKCTRL);
+
+	/* Isolate PHY in PMU after analog/UTMI/LINKCTRL shutdown */
+	inst->phy_cfg->phy_isol(inst, true);
 
 	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
+
+	return 0;
+}
+
+static int exynos850_usbdrd_phy_power_on(struct phy *phy)
+{
+	struct phy_usb_instance *inst = phy_get_drvdata(phy);
+	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
+	int ret;
+
+	ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_core_clks,
+				      phy_drd->core_clks);
+	if (ret)
+		return ret;
+
+	ret = regulator_bulk_enable(phy_drd->drv_data->n_regulators,
+				    phy_drd->regulators);
+	if (ret) {
+		dev_err(phy_drd->dev, "Failed to enable PHY regulator(s)\n");
+		clk_bulk_disable_unprepare(phy_drd->drv_data->n_core_clks,
+					   phy_drd->core_clks);
+		return ret;
+	}
+
+	return 0;
+}
+
+static int exynos850_usbdrd_phy_power_off(struct phy *phy)
+{
+	struct phy_usb_instance *inst = phy_get_drvdata(phy);
+	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
+
+	regulator_bulk_disable(phy_drd->drv_data->n_regulators,
+			       phy_drd->regulators);
+	clk_bulk_disable_unprepare(phy_drd->drv_data->n_core_clks,
+				   phy_drd->core_clks);
 
 	return 0;
 }
@@ -1684,8 +1735,8 @@ static int exynos850_usbdrd_phy_exit(struct phy *phy)
 static const struct phy_ops exynos850_usbdrd_phy_ops = {
 	.init		= exynos850_usbdrd_phy_init,
 	.exit		= exynos850_usbdrd_phy_exit,
-	.power_on	= exynos5_usbdrd_phy_power_on,
-	.power_off	= exynos5_usbdrd_phy_power_off,
+	.power_on	= exynos850_usbdrd_phy_power_on,
+	.power_off	= exynos850_usbdrd_phy_power_off,
 	.owner		= THIS_MODULE,
 };
 

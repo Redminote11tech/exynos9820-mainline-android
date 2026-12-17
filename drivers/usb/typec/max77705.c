@@ -305,6 +305,7 @@ struct max77705_usbc {
 	struct delayed_work vbus_work;
 	struct delayed_work recover_work;
 	struct delayed_work dr_swap_work;
+	struct delayed_work resume_work;
 	struct work_struct backoff_work;
 	struct notifier_block chg_nb;
 	atomic_t chg_events;		/* the charger's changes, counted by chg_nb */
@@ -2047,6 +2048,8 @@ static void max77705_usbc_teardown(void *data)
 	usb_role_switch_put(u->role_sw);
 }
 
+static void max77705_usbc_resume_work(struct work_struct *work);
+
 static int max77705_usbc_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -2075,6 +2078,7 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	INIT_DELAYED_WORK(&u->vbus_work, max77705_usbc_vbus_work);
 	INIT_DELAYED_WORK(&u->recover_work, max77705_usbc_recover_work);
 	INIT_DELAYED_WORK(&u->dr_swap_work, max77705_usbc_dr_swap_work);
+	INIT_DELAYED_WORK(&u->resume_work, max77705_usbc_resume_work);
 	INIT_WORK(&u->backoff_work, max77705_usbc_backoff_work);
 	INIT_KFIFO(u->ev_fifo);
 
@@ -2219,6 +2223,29 @@ err_put_connector:
 	return ret;
 }
 
+static void max77705_usbc_resume_work(struct work_struct *work)
+{
+	struct max77705_usbc *u = container_of(work, struct max77705_usbc,
+					       resume_work.work);
+
+	guard(mutex)(&u->lock);
+	if ((u->partner || u->ccstat != MAX77705_CC_NONE) &&
+	    u->data_role == TYPEC_DEVICE) {
+		if (max77705_usbc_cmd_byte(u, MAX77705_OP_CTRL1_W,
+					   MAX77705_MUIC_COM_USB))
+			dev_warn(u->dev, "resume: cannot route D+/D- to USB\n");
+	}
+}
+
+static int max77705_usbc_suspend(struct device *dev)
+{
+	struct max77705_usbc *u = dev_get_drvdata(dev);
+
+	if (u)
+		cancel_delayed_work_sync(&u->resume_work);
+	return 0;
+}
+
 static int max77705_usbc_resume(struct device *dev)
 {
 	struct max77705_usbc *u = dev_get_drvdata(dev);
@@ -2226,8 +2253,10 @@ static int max77705_usbc_resume(struct device *dev)
 	if (!u)
 		return 0;
 
+	/* Re-close MUIC D+/D- switch immediately so DWC3 can enumerate on wake */
 	guard(mutex)(&u->lock);
-	if (u->partner && u->data_role == TYPEC_DEVICE) {
+	if ((u->partner || u->ccstat != MAX77705_CC_NONE) &&
+	    u->data_role == TYPEC_DEVICE) {
 		if (max77705_usbc_cmd_byte(u, MAX77705_OP_CTRL1_W,
 					   MAX77705_MUIC_COM_USB))
 			dev_warn(u->dev, "resume: cannot route D+/D- to USB\n");
@@ -2235,7 +2264,7 @@ static int max77705_usbc_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(max77705_usbc_pm_ops, NULL,
+static DEFINE_SIMPLE_DEV_PM_OPS(max77705_usbc_pm_ops, max77705_usbc_suspend,
 				max77705_usbc_resume);
 
 static const struct of_device_id max77705_usbc_of_match[] = {

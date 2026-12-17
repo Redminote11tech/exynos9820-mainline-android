@@ -4862,8 +4862,13 @@ int dwc3_gadget_suspend(struct dwc3 *dwc)
 
 int dwc3_gadget_resume(struct dwc3 *dwc)
 {
+	dev_notice(dwc->dev, "gadget_resume: driver=%d softconnect=%d\n",
+		   !!dwc->gadget_driver, dwc->softconnect);
+
 	if (!dwc->gadget_driver || !dwc->softconnect)
 		return 0;
 
+	dwc3_gadget_soft_disconnect(dwc);
+	msleep(50);
 	return dwc3_gadget_soft_connect(dwc);
 }

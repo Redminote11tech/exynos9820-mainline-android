@@ -42,6 +42,12 @@
 
 #include "exynos-pmu.h"
 
+#if IS_ENABLED(CONFIG_TZDEV)
+extern unsigned long tz_iwservice_get_cpu_mask(void);
+#else
+static inline unsigned long tz_iwservice_get_cpu_mask(void) { return 0; }
+#endif
+
 /* PMU (0x15860000) */
 #define PMU_EINT_WAKEUP_MASK		0x060c	/* gpa0..gpa3, 8 bits each (EINT 0..31): 1 = masked */
 #define PMU_EINT_WAKEUP_MASK2		0x061c	/* gpa4 (EINT 32, 33) */
@@ -51,6 +57,7 @@
 #define PMU_AUD_STATUS			0x1904
 #define PMU_DPU_STATUS			0x1e04
 #define PMU_G3D_STATUS			0x2104
+#define PMU_FSYS0A_STATUS		0x2204
 #define PMU_G2D_STATUS			0x2304
 #define PMU_MFC_STATUS			0x2604
 #define PMU_CP_INT_EN			0x3044
@@ -612,12 +619,14 @@ static int sleep_enter(suspend_state_t state)
 		return 0;
 	}
 
-	pr_notice("exynos9820-sleep: enter mode=%d dpu=%u g3d=%u mfc=%u g2d=%u aud=%u mif=%02x\n",
+	pr_notice("exynos9820-sleep: enter mode=%d dpu=%u g3d=%u fsys0a=%u mfc=%u g2d=%u aud=%u mif=%02x tzmask=%lx\n",
 		  m, !!(pmu_read(PMU_DPU_STATUS) & BIT(0)),
 		  !!(pmu_read(PMU_G3D_STATUS) & BIT(0)),
+		  !!(pmu_read(PMU_FSYS0A_STATUS) & BIT(0)),
 		  !!(pmu_read(PMU_MFC_STATUS) & BIT(0)),
 		  !!(pmu_read(PMU_G2D_STATUS) & BIT(0)),
-		  !!(pmu_read(PMU_AUD_STATUS) & BIT(0)), last.mif_request[0]);
+		  !!(pmu_read(PMU_AUD_STATUS) & BIT(0)), last.mif_request[0],
+		  tz_iwservice_get_cpu_mask());
 	pmucal_lpm_handshake_init();
 	lpm_sleep();
 	early_wakeup_dpu_save();
