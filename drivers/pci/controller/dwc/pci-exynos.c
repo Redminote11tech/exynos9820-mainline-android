@@ -598,6 +598,9 @@ static void exynos9820_pcie_wlan_en_pdn(struct device *dev)
 		dev_warn(dev, "WLAN_REG_ON power-down config: %d\n", ret);
 }
 
+static struct exynos_pcie *exynos9820_pcie_ep;
+static DEFINE_MUTEX(exynos9820_pcie_reset_lock);
+
 static int exynos_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -614,6 +617,7 @@ static int exynos_pcie_probe(struct platform_device *pdev)
 	ep->is_exynos9820 = !!of_device_get_match_data(dev);
 
 	if (ep->is_exynos9820) {
+		exynos9820_pcie_ep = ep;
 		ep->phy_base = devm_platform_ioremap_resource_byname(pdev, "phy");
 		if (IS_ERR(ep->phy_base))
 			return PTR_ERR(ep->phy_base);
@@ -726,6 +730,39 @@ void exynos9820_pcie_request_wl_reset(void)
 	atomic_set(&exynos9820_pcie_wl_reset_req, 1);
 }
 EXPORT_SYMBOL_GPL(exynos9820_pcie_request_wl_reset);
+
+int exynos9820_pcie_runtime_reset(void)
+{
+	struct exynos_pcie *ep = exynos9820_pcie_ep;
+	struct dw_pcie *pci;
+	int ret;
+
+	if (!ep || !ep->is_exynos9820)
+		return -ENODEV;
+
+	mutex_lock(&exynos9820_pcie_reset_lock);
+	pci = &ep->pci;
+	exynos_pcie_writel(pci->elbi_base, 0, PCIE_IRQ_EN_PULSE);
+	exynos_pcie_clear_irq_pulse(ep);
+	if (ep->perst_gpio)
+		gpiod_set_value_cansleep(ep->perst_gpio, 0);
+	exynos_pcie_writel(pci->elbi_base, 0, PCIE_APP_LTSSM_ENABLE);
+	if (ep->wl_reg_on_gpio) {
+		gpiod_set_value_cansleep(ep->wl_reg_on_gpio, 0);
+		ep->wl_powered_off = true;
+	}
+	exynos9820_pcie_phy_pwrdn(ep);
+	msleep(100);
+	ep->suspended = true;
+	ret = exynos9820_pcie_link_resume(ep);
+	ep->suspended = false;
+	mutex_unlock(&exynos9820_pcie_reset_lock);
+
+	dev_notice(pci->dev, "runtime WL_REG_ON + PCIe link reset: %s (%d)\n",
+		   ret ? "failed" : "link up", ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos9820_pcie_runtime_reset);
 
 static int exynos_pcie_suspend_noirq(struct device *dev)
 {

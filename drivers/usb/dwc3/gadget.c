@@ -22,6 +22,7 @@
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
 
+#include <linux/soc/samsung/exynos-pmu.h>
 #include "debug.h"
 #include "core.h"
 #include "gadget.h"
@@ -2807,6 +2808,9 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 		if (pm_runtime_suspended(dwc->dev))
 			return 0;
 	}
+
+	if (is_on)
+		max77705_usbc_route_usb();
 
 	/*
 	 * Check the return value for successful resume, or error.  For a

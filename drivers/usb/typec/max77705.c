@@ -35,6 +35,7 @@
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
 #include <linux/usb/max77705-dp.h>
+#include <linux/soc/samsung/exynos-pmu.h>
 #include <linux/usb/pd.h>
 #include <linux/usb/pd_vdo.h>
 #include <linux/usb/role.h>
@@ -2024,9 +2025,31 @@ static int max77705_usbc_get_snk_pdos(struct max77705_usbc *u,
 	return 0;
 }
 
+static struct max77705_usbc *max77705_usbc_dev;
+
+void max77705_usbc_route_usb(void)
+{
+	struct max77705_usbc *u = READ_ONCE(max77705_usbc_dev);
+	int ret;
+
+	if (!u)
+		return;
+
+	guard(mutex)(&u->lock);
+	if (u->data_role == TYPEC_HOST)
+		return;
+	ret = max77705_usbc_cmd_byte(u, MAX77705_OP_CTRL1_W,
+				     MAX77705_MUIC_COM_USB);
+	dev_notice(u->dev, "route_usb: ccstat=%d role=%d partner=%d ret=%d\n",
+		   u->ccstat, u->data_role, !!u->partner, ret);
+}
+EXPORT_SYMBOL_GPL(max77705_usbc_route_usb);
+
 static void max77705_usbc_teardown(void *data)
 {
 	struct max77705_usbc *u = data;
+
+	WRITE_ONCE(max77705_usbc_dev, NULL);
 
 	if (u->chg_psy)
 		power_supply_unreg_notifier(&u->chg_nb);
@@ -2212,6 +2235,7 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	mutex_unlock(&u->lock);
 
 	/* Pick up whatever is attached already. */
+	WRITE_ONCE(max77705_usbc_dev, u);
 	queue_work(u->wq, &u->work);
 
 	return 0;

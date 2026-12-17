@@ -624,16 +624,77 @@ static bool brcmf_pcie_gone(struct brcmf_pciedev_info *devinfo)
 	return atomic_read(&devinfo->gone) || pci_dev_is_disconnected(devinfo->pdev);
 }
 
+static void brcmf_pcie_restore_bars(struct pci_dev *pdev);
+static void brcmf_pcie_remove(struct pci_dev *pdev);
+static int brcmf_pcie_probe(struct pci_dev *pdev,
+			    const struct pci_device_id *id);
+
+static DEFINE_SPINLOCK(brcmf_recovery_lock);
+static struct pci_dev *brcmf_recovery_pdev;
+
+static void brcmf_pcie_recovery_work_fn(struct work_struct *work)
+{
+	struct pci_dev *pdev;
+	struct brcmf_bus *bus;
+	unsigned long flags;
+	int err;
+
+	spin_lock_irqsave(&brcmf_recovery_lock, flags);
+	pdev = brcmf_recovery_pdev;
+	brcmf_recovery_pdev = NULL;
+	spin_unlock_irqrestore(&brcmf_recovery_lock, flags);
+	if (!pdev)
+		return;
+
+	msleep(200);
+	device_lock(&pdev->dev);
+	bus = dev_get_drvdata(&pdev->dev);
+	if (!bus || brcmf_pcie_gone(bus->bus_priv.pcie->devinfo)) {
+		if (bus) {
+			struct brcmf_pciedev_info *devinfo =
+				bus->bus_priv.pcie->devinfo;
+			if (devinfo->ci) {
+				brcmf_chip_detach(devinfo->ci);
+				devinfo->ci = NULL;
+			}
+			brcmf_pcie_remove(pdev);
+		}
+		err = exynos9820_pcie_runtime_reset();
+		if (!err) {
+			brcmf_pcie_restore_bars(pdev);
+			err = brcmf_pcie_probe(pdev, NULL);
+		}
+		dev_notice(&pdev->dev, "runtime Wi-Fi recovery %s (err=%d)\n",
+			   err ? "failed" : "complete", err);
+		if (err)
+			exynos9820_pcie_request_wl_reset();
+		else
+			pm_wakeup_event(&pdev->dev, 3000);
+	}
+	device_unlock(&pdev->dev);
+	pci_dev_put(pdev);
+}
+
+static DECLARE_WORK(brcmf_pcie_recovery_work, brcmf_pcie_recovery_work_fn);
+
 static void brcmf_pcie_set_gone(struct brcmf_pciedev_info *devinfo, const char *what)
 {
 	struct brcmf_bus *bus = dev_get_drvdata(&devinfo->pdev->dev);
+	unsigned long flags;
 
 	if (atomic_xchg(&devinfo->gone, 1))
 		return;
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
 	if (bus)
 		brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
-	dev_err(&devinfo->pdev->dev, "the device is gone (%s), leaving it alone\n", what);
+	dev_err(&devinfo->pdev->dev, "the device is gone (%s), scheduling runtime recovery\n", what);
+	exynos9820_pcie_request_wl_reset();
+
+	spin_lock_irqsave(&brcmf_recovery_lock, flags);
+	if (!brcmf_recovery_pdev)
+		brcmf_recovery_pdev = pci_dev_get(devinfo->pdev);
+	spin_unlock_irqrestore(&brcmf_recovery_lock, flags);
+	schedule_work(&brcmf_pcie_recovery_work);
 }
 
 

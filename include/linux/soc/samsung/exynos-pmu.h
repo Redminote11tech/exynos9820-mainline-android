@@ -41,7 +41,9 @@ static inline struct regmap *exynos_get_pmu_regmap_by_phandle(struct device_node
 u32 exynos9820_sleep_release_pads(u32 mask);
 bool exynos9820_pcie_consume_perst(void);
 void exynos9820_pcie_request_wl_reset(void);
+int exynos9820_pcie_runtime_reset(void);
 void exynos9820_sleep_defer_ms(unsigned int ms);
+void max77705_usbc_route_usb(void);
 #else
 static inline u32 exynos9820_sleep_release_pads(u32 mask)
 {
@@ -54,7 +56,14 @@ static inline bool exynos9820_pcie_consume_perst(void)
 static inline void exynos9820_pcie_request_wl_reset(void)
 {
 }
+static inline int exynos9820_pcie_runtime_reset(void)
+{
+	return -ENODEV;
+}
 static inline void exynos9820_sleep_defer_ms(unsigned int ms)
+{
+}
+static inline void max77705_usbc_route_usb(void)
 {
 }
 #endif
