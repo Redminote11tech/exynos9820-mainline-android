@@ -835,10 +835,10 @@ static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
 		msleep(100);
 	}
 
-	/* Restore ASPM */
+	/* Keep ASPM disabled on Exynos 9820 to avoid L1/CLKREQ# glitches */
 	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
 	pci_write_config_dword(devinfo->pdev, BRCMF_PCIE_REG_LINK_STATUS_CTRL,
-			       lsc);
+			       lsc & ~BRCMF_PCIE_LINK_STATUS_CTRL_ASPM_ENAB);
 
 	core = brcmf_chip_get_core(devinfo->ci, BCMA_CORE_PCIE2);
 	if (core->rev <= 13) {
@@ -858,9 +858,29 @@ static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
 }
 
 
+static void brcmf_pcie_disable_aspm(struct pci_dev *pdev)
+{
+	int l1ss;
+	u32 val;
+
+	pcie_capability_clear_word(pdev, PCI_EXP_LNKCTL,
+				   PCI_EXP_LNKCTL_ASPMC |
+				   PCI_EXP_LNKCTL_CLKREQ_EN);
+	l1ss = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_L1SS);
+	if (l1ss) {
+		pci_read_config_dword(pdev, l1ss + PCI_L1SS_CTL1, &val);
+		if (val & PCI_L1SS_CTL1_L1SS_MASK) {
+			val &= ~PCI_L1SS_CTL1_L1SS_MASK;
+			pci_write_config_dword(pdev, l1ss + PCI_L1SS_CTL1, val);
+		}
+	}
+}
+
 static void brcmf_pcie_attach(struct brcmf_pciedev_info *devinfo)
 {
 	u32 config;
+
+	brcmf_pcie_disable_aspm(devinfo->pdev);
 
 	/* BAR1 window may not be sized properly */
 	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
@@ -1131,7 +1151,7 @@ void brcmf_pcie_kick_on_timeout(struct device *dev)
 	if (!devinfo || devinfo->state != BRCMFMAC_PCIE_STATE_UP || brcmf_pcie_gone(devinfo))
 		return;
 
-	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+	/* BAR0 is already on BCMA_CORE_PCIE2 at runtime; do not race BAR0_WINDOW with ISR */
 	mbint = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint);
 	mbmask = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxmask);
 	ctrl = devinfo->shared.commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
@@ -3180,6 +3200,7 @@ static void brcmf_pcie_restore_bars(struct pci_dev *pdev)
 				      cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
 	}
 	pci_restore_msi_state(pdev);
+	brcmf_pcie_disable_aspm(pdev);
 }
 
 static int brcmf_pcie_pm_leave_D3(struct device *dev)

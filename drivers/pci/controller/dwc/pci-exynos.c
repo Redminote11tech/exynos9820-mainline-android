@@ -259,6 +259,7 @@ static int exynos_pcie_start_link(struct dw_pcie *pci)
 		dw_pcie_writel_dbi(pci, 0x70 + PCI_EXP_LNKCAP, val);
 		dw_pcie_writel_dbi(pci, 0x40 + PCI_PM_CTRL, 0x0);
 		val = dw_pcie_readl_dbi(pci, 0x70 + PCI_EXP_LNKCTL);
+		val &= ~(PCI_EXP_LNKCTL_ASPMC | PCI_EXP_LNKCTL_CLKREQ_EN);
 		dw_pcie_writel_dbi(pci, 0x70 + PCI_EXP_LNKCTL, val | PCI_EXP_LNKCTL_RL);
 		val = dw_pcie_readl_dbi(pci, 0x70 + PCI_EXP_LNKCTL2);
 		val = (val & ~PCI_EXP_LNKCTL2_TLS) | PCI_EXP_LNKCTL2_TLS_2_5GT;
@@ -326,7 +327,7 @@ static void exynos_pcie_enable_irq_pulse(struct exynos_pcie *ep)
 		  IRQ_INTC_ASSERT | IRQ_INTD_ASSERT;
 
 	if (ep->is_exynos9820) {
-		val |= BIT(29); /* IRQ_MSI_CTRL_EN_RISING_EDG */
+		val |= BIT(29) | BIT(30); /* IRQ_MSI_CTRL_EN_RISING_EDG | IRQ_LINK_DOWN */
 		exynos_pcie_writel(pci->elbi_base, 0, 0x34);
 		exynos_pcie_writel(pci->elbi_base, 0, 0x38);
 	}
@@ -348,10 +349,19 @@ static void exynos9820_pcie_msi_isr(struct irq_desc *desc)
 	val = exynos_pcie_readl(pci->elbi_base, PCIE_IRQ_PULSE);
 	exynos_pcie_writel(pci->elbi_base, val, PCIE_IRQ_PULSE);
 
+	if (val & BIT(30))
+		dev_warn_ratelimited(pci->dev,
+				     "PCIe link down! linkup=0x%x hist=0x%x,0x%x,0x%x,0x%x\n",
+				     exynos_pcie_readl(pci->elbi_base, PCIE_ELBI_RDLH_LINKUP),
+				     exynos_pcie_readl(pci->elbi_base, 0x138),
+				     exynos_pcie_readl(pci->elbi_base, 0x13C),
+				     exynos_pcie_readl(pci->elbi_base, 0x140),
+				     exynos_pcie_readl(pci->elbi_base, 0x144));
+
 	if (val & BIT(29)) {
 		dw_handle_msi_irq(pp);
 		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK, 0xffffffff);
-		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK, 0x0);
+		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK, pp->irq_mask[0]);
 	}
 
 	val = exynos_pcie_readl(pci->elbi_base, PCIE_IRQ_LEVEL);
