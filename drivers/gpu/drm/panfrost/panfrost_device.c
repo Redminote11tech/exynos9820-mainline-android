@@ -489,6 +489,7 @@ static int panfrost_device_runtime_resume(struct device *dev)
 			goto err_bus_ace_clk;
 	}
 
+	panfrost_gpu_exynos9820_resume(pfdev);
 	panfrost_device_reset(pfdev, true);
 	panfrost_devfreq_resume(pfdev);
 
@@ -514,9 +515,20 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 		return -EBUSY;
 
 	panfrost_devfreq_suspend(pfdev);
+	if (pfdev->pfdevfreq.devfreq) {
+		unsigned long min_freq = 0;
+		struct dev_pm_opp *opp = dev_pm_opp_find_freq_ceil(dev, &min_freq);
+
+		if (!IS_ERR(opp)) {
+			if (!dev_pm_opp_set_rate(dev, min_freq))
+				pfdev->pfdevfreq.current_frequency = min_freq;
+			dev_pm_opp_put(opp);
+		}
+	}
 	panfrost_jm_suspend_irq(pfdev);
 	panfrost_mmu_suspend_irq(pfdev);
 	panfrost_gpu_suspend_irq(pfdev);
+	panfrost_gpu_soft_reset(pfdev);
 	panfrost_gpu_power_off(pfdev);
 
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {

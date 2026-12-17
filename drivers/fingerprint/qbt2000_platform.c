@@ -6,6 +6,7 @@
 
 #include "fingerprint.h"
 #include "qbt2000_common.h"
+#include <linux/soc/samsung/exynos-pmu.h>
 
 int qbt2000_set_clk(struct qbt2000_drvdata *drvdata, bool onoff)
 {
@@ -47,6 +48,7 @@ int qbt2000_set_clk(struct qbt2000_drvdata *drvdata, bool onoff)
 	} else {
 		if (drvdata->fp_spi_lock)
 			__pm_relax(drvdata->fp_spi_lock);
+		exynos9820_sleep_defer_ms(2500);
 		drvdata->enabled_clk = false;
 	}
 	return 0;

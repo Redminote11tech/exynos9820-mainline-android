@@ -3137,8 +3137,20 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	if (did_perst)
 		brcmf_pcie_restore_bars(devinfo->pdev);
 
-	if (brcmf_pcie_gone(devinfo))
+	if (brcmf_pcie_gone(devinfo)) {
+		u16 vid = 0xffff;
+
+		if (did_perst && !pci_dev_is_disconnected(devinfo->pdev))
+			pci_read_config_word(devinfo->pdev, PCI_VENDOR_ID, &vid);
+		if (vid != 0xffff) {
+			dev_notice(&devinfo->pdev->dev,
+				   "leave_D3: device back after PERST#/WL_REG_ON (vid=0x%04x), reprobing\n",
+				   vid);
+			goto cleanup;
+		}
+		exynos9820_pcie_request_wl_reset();
 		return 0;
+	}
 
 	/*
 	 * After PERST# the BAR0 window points at chipcommon again, and Broadcom's
@@ -3221,8 +3233,10 @@ cleanup:
 		devinfo->irq_disabled = false;
 		enable_irq(devinfo->pdev->irq);
 	}
-	brcmf_chip_detach(devinfo->ci);
-	devinfo->ci = NULL;
+	if (devinfo->ci) {
+		brcmf_chip_detach(devinfo->ci);
+		devinfo->ci = NULL;
+	}
 	pdev = devinfo->pdev;
 	brcmf_pcie_remove(pdev);
 

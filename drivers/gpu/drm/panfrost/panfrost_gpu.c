@@ -595,6 +595,16 @@ static void exynos9820_ensure_g3d_powered(struct panfrost_device *pfdev, bool do
 			pr_info("panfrost_exynos: probe EMBEDDED_G3D_STATUS=0x%x G3D_STATUS=0x%x (saving CMU)\n",
 				emb_st, g3d_st);
 			exynos9820_g3d_save_cmu();
+		} else if (exynos9820_cmu_g3d_base && exynos9820_sysreg_g3d_base) {
+			u32 qch = readl_relaxed(exynos9820_cmu_g3d_base + 0x303c);
+			u32 drcg = readl_relaxed(exynos9820_sysreg_g3d_base + 0x0104);
+
+			if (qch != exynos9820_cmu_g3d_vals[8] || drcg != exynos9820_sysreg_g3d_drcg) {
+				exynos9820_g3d_restore_cmu();
+				pr_notice("panfrost_exynos: restored CMU_G3D after sleep (qch 0x%x->0x%x drcg 0x%x->0x%x)\n",
+					  qch, exynos9820_cmu_g3d_vals[8],
+					  drcg, exynos9820_sysreg_g3d_drcg);
+			}
 		}
 		mutex_unlock(&exynos9820_g3d_lock);
 		return;
@@ -648,6 +658,11 @@ static void exynos9820_ensure_g3d_powered(struct panfrost_device *pfdev, bool do
 
 	if (do_reset)
 		panfrost_device_reset(pfdev, true);
+}
+
+void panfrost_gpu_exynos9820_resume(struct panfrost_device *pfdev)
+{
+	exynos9820_ensure_g3d_powered(pfdev, false);
 }
 
 int panfrost_gpu_init(struct panfrost_device *pfdev)

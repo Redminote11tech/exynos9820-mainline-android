@@ -1037,6 +1037,11 @@ static int decon_pm_suspend(struct device *dev)
 	struct decon_kms *dk = dev_get_drvdata(dev);
 	unsigned long flags;
 	bool running;
+	u32 val;
+
+	if (readl_poll_timeout(dk->decon + DECON_SHADOW_REG_UPDATE_REQ, val,
+			       !val, 100, 50000))
+		dev_warn(dev, "shadow reg update still pending before sleep (0x%x)\n", val);
 
 	spin_lock_irqsave(&dk->trig_lock, flags);
 	dk->sleeping = true;
@@ -1049,6 +1054,8 @@ static int decon_pm_suspend(struct device *dev)
 
 	if (read_poll_timeout(decon_frame_running, running, !running, 100, 50000, false, dk))
 		dev_warn(dev, "a frame did not end in 50 ms before sleep\n");
+	if (dk->dsim)
+		writel(0xffffffff, dk->dsim + DSIM_INTSRC);
 	return 0;
 }
 
