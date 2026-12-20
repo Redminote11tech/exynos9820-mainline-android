@@ -146,8 +146,8 @@
 		};
 
 		g3d-thermal {
-			polling-delay-passive = <250>;
-			polling-delay = <5000>;
+			polling-delay-passive = <100>;
+			polling-delay = <1000>;
 			thermal-sensors = <&tmu_top EXYNOS9820_TMU_TOP_G3D>;
 
 			trips {

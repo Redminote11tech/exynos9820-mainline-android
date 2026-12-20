@@ -764,10 +764,10 @@ static int acpm_tmu_suspend(struct device *dev)
 		goto err_restore_sensors;
 
 	if (priv->exynos9820_hw_init) {
-		ret = pm_runtime_resume_and_get(dev);
+		ret = clk_bulk_prepare_enable(priv->num_clks, priv->clks);
 		if (!ret) {
 			exynos9820_tmu_hw_control(priv, false);
-			pm_runtime_put_sync(dev);
+			clk_bulk_disable_unprepare(priv->num_clks, priv->clks);
 		}
 	}
 
@@ -814,10 +814,10 @@ static int acpm_tmu_resume(struct device *dev)
 		goto err_suspend_acpm;
 
 	if (priv->exynos9820_hw_init) {
-		ret = pm_runtime_resume_and_get(dev);
+		ret = clk_bulk_prepare_enable(priv->num_clks, priv->clks);
 		if (!ret) {
 			exynos9820_tmu_hw_control(priv, true);
-			pm_runtime_put_autosuspend(dev);
+			clk_bulk_disable_unprepare(priv->num_clks, priv->clks);
 		}
 	}
 

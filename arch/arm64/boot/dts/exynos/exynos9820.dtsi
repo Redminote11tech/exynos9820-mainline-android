@@ -1385,9 +1385,12 @@
 				     <GIC_SPI 287 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 289 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "job", "mmu", "gpu";
-			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_G3D>;
+			clocks = <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_G3D>,
+				 <&acpm_ipc EXYNOS9820_CLK_ACPM_DVFS_MIF>;
+			clock-names = "core", "bus_mif";
 			samsung,pmu-syscon = <&pmu_system_controller 0x2104>;
 			operating-points-v2 = <&gpu_opp_table>;
+			dynamic-power-coefficient = <150>;
 			#cooling-cells = <2>;
 			/* Keep S-Boot's G3D power domain active; powering down pd_embedded_g3d
 			 * fails without Samsung secure-world restore and hangs GPU resume. */

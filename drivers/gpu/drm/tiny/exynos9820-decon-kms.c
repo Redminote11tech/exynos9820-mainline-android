@@ -91,6 +91,8 @@
 #define IDMA_FMT_ABGR8888		1
 #define IDMA_FMT_XRGB8888		4
 #define IDMA_FMT_XBGR8888		5
+#define IDMA_FMT_YUV420_2P		24
+#define IDMA_FMT_YVU420_2P		25
 #define IDMA_SRC_SIZE			0x0010
 #define IDMA_SRC_OFFSET			0x0014
 #define IDMA_IMG_SIZE			0x0018
@@ -109,6 +111,7 @@
 #define DPP_ALL_IRQ_MASK		(0x21 << 1)
 #define DPP_IN_CON			0x0008
 #define DPP_ALPHA_SEL			BIT(3)
+#define DPP_IMG_FORMAT_YUV420_8P	2
 #define DPP_IMG_SIZE			0x0018
 #define DPP_SCALED_IMG_SIZE		0x002c
 #define DPP_MAIN_H_RATIO		0x0044
@@ -185,15 +188,17 @@ struct decon_ch_desc {
 	const char *dpp_name;
 	bool has_afbc;
 	bool has_scaler;
+	bool has_yuv;
+	bool has_rot;
 };
 
 static const struct decon_ch_desc decon_ch_descs[DECON_NR_WINDOWS] = {
-	[0] = { "idma-gf0",   "dpp-gf0",   true,  false },
-	[1] = { "idma-vgrfs", "dpp-vgrfs", true,  true  },
-	[2] = { "idma-gf1",   "dpp-gf1",   true,  false },
-	[3] = { "idma-vgf",   "dpp-vgf",   true,  false },
-	[4] = { "idma-vg",    "dpp-vg",    false, false },
-	[5] = { "idma-vgs",   "dpp-vgs",   false, true  },
+	[0] = { "idma-gf0",   "dpp-gf0",   true,  false, false, false },
+	[1] = { "idma-vgrfs", "dpp-vgrfs", true,  true,  true,  true  },
+	[2] = { "idma-gf1",   "dpp-gf1",   true,  false, false, false },
+	[3] = { "idma-vgf",   "dpp-vgf",   true,  false, true,  false },
+	[4] = { "idma-vg",    "dpp-vg",    false, false, true,  false },
+	[5] = { "idma-vgs",   "dpp-vgs",   false, true,  true,  false },
 };
 
 struct decon_plane {
@@ -203,6 +208,8 @@ struct decon_plane {
 	void __iomem *dpp;
 	bool has_afbc;
 	bool has_scaler;
+	bool has_yuv;
+	bool has_rot;
 	bool present;
 	u32 default_in_con;
 };
@@ -211,10 +218,15 @@ struct decon_win_cfg {
 	bool enabled;
 	unsigned int ch_id;
 	u32 base;
+	u32 base_c;
 	u32 in_con;
 	u32 src_size;
 	u32 src_offset;
 	u32 img_size;
+	u32 dpp_img_size;
+	u32 scaled_size;
+	u32 h_ratio;
+	u32 v_ratio;
 	u32 dpp_in_con;
 	u32 win_ctrl0;
 	u32 win_ctrl1;
@@ -545,7 +557,7 @@ static void decon_apply_win_cfg(struct decon_kms *dk, unsigned int win,
 		writel(cfg->base, dp->idma + IDMA_IN_BASE_ADDR_C);
 	} else {
 		writel(0, dp->idma + IDMA_RECOVERY_CTRL);
-		writel(0, dp->idma + IDMA_IN_BASE_ADDR_C);
+		writel(cfg->base_c, dp->idma + IDMA_IN_BASE_ADDR_C);
 	}
 
 	writel(cfg->in_con, dp->idma + IDMA_IN_CON);
@@ -555,12 +567,16 @@ static void decon_apply_win_cfg(struct decon_kms *dk, unsigned int win,
 	writel(cfg->base, dp->idma + IDMA_IN_BASE_ADDR_Y);
 
 	if (dp->dpp) {
-		writel(cfg->img_size, dp->dpp + DPP_IMG_SIZE);
+		writel(cfg->dpp_img_size ? cfg->dpp_img_size : cfg->img_size,
+		       dp->dpp + DPP_IMG_SIZE);
 		writel(cfg->dpp_in_con, dp->dpp + DPP_IN_CON);
 		if (dp->has_scaler) {
-			writel(cfg->img_size, dp->dpp + DPP_SCALED_IMG_SIZE);
-			writel(DPP_RATIO_1TO1, dp->dpp + DPP_MAIN_H_RATIO);
-			writel(DPP_RATIO_1TO1, dp->dpp + DPP_MAIN_V_RATIO);
+			writel(cfg->scaled_size ? cfg->scaled_size : cfg->img_size,
+			       dp->dpp + DPP_SCALED_IMG_SIZE);
+			writel(cfg->h_ratio ? cfg->h_ratio : DPP_RATIO_1TO1,
+			       dp->dpp + DPP_MAIN_H_RATIO);
+			writel(cfg->v_ratio ? cfg->v_ratio : DPP_RATIO_1TO1,
+			       dp->dpp + DPP_MAIN_V_RATIO);
 		}
 	}
 
@@ -634,9 +650,35 @@ static u32 decon_idma_format(u32 fourcc)
 		return IDMA_FMT_ARGB8888;
 	case DRM_FORMAT_XBGR8888:
 		return IDMA_FMT_XRGB8888;
+	case DRM_FORMAT_NV12:
+		return IDMA_FMT_YUV420_2P;
+	case DRM_FORMAT_NV21:
+		return IDMA_FMT_YVU420_2P;
 	case DRM_FORMAT_XRGB8888:
 	default:
 		return IDMA_FMT_XBGR8888;
+	}
+}
+
+static u32 decon_idma_rotation(unsigned int rot)
+{
+	switch (rot) {
+	case DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_X:
+		return 1;
+	case DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_Y:
+		return 2;
+	case DRM_MODE_ROTATE_180:
+		return 3;
+	case DRM_MODE_ROTATE_90:
+		return 4;
+	case DRM_MODE_ROTATE_90 | DRM_MODE_REFLECT_X:
+		return 5;
+	case DRM_MODE_ROTATE_90 | DRM_MODE_REFLECT_Y:
+		return 6;
+	case DRM_MODE_ROTATE_270:
+		return 7;
+	default:
+		return 0;
 	}
 }
 
@@ -647,7 +689,8 @@ static bool decon_plane_format_mod_supported(struct drm_plane *plane,
 
 	if (modifier == DRM_FORMAT_MOD_LINEAR)
 		return true;
-	if (dp->has_afbc && modifier == DECON_AFBC_MODIFIER)
+	if (dp->has_afbc && modifier == DECON_AFBC_MODIFIER &&
+	    format != DRM_FORMAT_NV12 && format != DRM_FORMAT_NV21)
 		return true;
 	return false;
 }
@@ -660,6 +703,9 @@ static int decon_plane_atomic_check(struct drm_plane *plane,
 	struct decon_plane *dp = to_decon_plane(plane);
 	struct drm_crtc_state *crtc_state;
 	struct drm_framebuffer *fb = plane_state->fb;
+	int min_scale = dp->has_scaler ? 0x2000 : DRM_PLANE_NO_SCALING;
+	int max_scale = dp->has_scaler ? 0x20000 : DRM_PLANE_NO_SCALING;
+	bool is_yuv;
 	u32 src_x, src_y, src_w, src_h;
 	int ret;
 
@@ -671,8 +717,7 @@ static int decon_plane_atomic_check(struct drm_plane *plane,
 		return -EINVAL;
 
 	ret = drm_atomic_helper_check_plane_state(plane_state, crtc_state,
-						  DRM_PLANE_NO_SCALING,
-						  DRM_PLANE_NO_SCALING,
+						  min_scale, max_scale,
 						  true, true);
 	if (ret || !plane_state->visible)
 		return ret;
@@ -681,13 +726,26 @@ static int decon_plane_atomic_check(struct drm_plane *plane,
 	src_y = plane_state->src.y1 >> 16;
 	src_w = drm_rect_width(&plane_state->src) >> 16;
 	src_h = drm_rect_height(&plane_state->src) >> 16;
+	is_yuv = (fb->format->format == DRM_FORMAT_NV12 ||
+		  fb->format->format == DRM_FORMAT_NV21);
 
-	if (src_w < 16 || src_h < 16 ||
-	    fb->pitches[0] % 4 || fb->pitches[0] / 4 > 0xffff)
+	if (src_w < 16 || src_h < 16)
+		return -EINVAL;
+
+	if (is_yuv) {
+		if (!dp->has_yuv || fb->modifier != DRM_FORMAT_MOD_LINEAR ||
+		    (src_x & 1) || (src_y & 1) || (src_w & 1) || (src_h & 1) ||
+		    fb->pitches[0] > 0xffff)
+			return -EINVAL;
+		return 0;
+	}
+
+	if (fb->pitches[0] % 4 || fb->pitches[0] / 4 > 0xffff)
 		return -EINVAL;
 
 	if (fb->modifier == DECON_AFBC_MODIFIER) {
 		if (!dp->has_afbc || src_x || src_y ||
+		    plane_state->rotation != DRM_MODE_ROTATE_0 ||
 		    !IS_ALIGNED(fb->pitches[0] / 4, 16))
 			return -EINVAL;
 	} else if (fb->modifier != DRM_FORMAT_MOD_LINEAR) {
@@ -783,7 +841,8 @@ static void decon_crtc_atomic_flush(struct drm_crtc *crtc,
 		unsigned int win;
 		u32 src_x, src_y, src_w, src_h;
 		u32 dst_x, dst_y, dst_w, dst_h;
-		u32 fmt;
+		u32 fmt, rot_val, dpp_w, dpp_h;
+		bool is_yuv;
 
 		if (!dp->present)
 			continue;
@@ -796,6 +855,9 @@ static void decon_crtc_atomic_flush(struct drm_crtc *crtc,
 		win = min_t(unsigned int, pst->normalized_zpos, DECON_NR_WINDOWS - 1);
 		addr = drm_fb_dma_get_gem_addr(fb, pst, 0);
 		fmt = decon_idma_format(fb->format->format);
+		is_yuv = (fb->format->format == DRM_FORMAT_NV12 ||
+			  fb->format->format == DRM_FORMAT_NV21);
+		rot_val = decon_idma_rotation(pst->rotation);
 		src_x = pst->src.x1 >> 16;
 		src_y = pst->src.y1 >> 16;
 		src_w = drm_rect_width(&pst->src) >> 16;
@@ -804,20 +866,31 @@ static void decon_crtc_atomic_flush(struct drm_crtc *crtc,
 		dst_y = pst->dst.y1;
 		dst_w = drm_rect_width(&pst->dst);
 		dst_h = drm_rect_height(&pst->dst);
+		dpp_w = (rot_val >= 4) ? src_h : src_w;
+		dpp_h = (rot_val >= 4) ? src_w : src_h;
 
 		cfg.enabled = true;
 		cfg.ch_id = dp->ch_id;
 		cfg.base = lower_32_bits(addr);
+		cfg.base_c = is_yuv ? lower_32_bits(drm_fb_dma_get_gem_addr(fb, pst, 1)) : 0;
 		cfg.afbc = (fb->modifier == DECON_AFBC_MODIFIER);
 		cfg.in_con = (dp->default_in_con & ~(IDMA_IMG_FORMAT |
 			      IDMA_ROTATION_MASK | IDMA_AFBC_EN | IDMA_BLOCK_EN)) |
 			     FIELD_PREP(IDMA_IMG_FORMAT, fmt) |
+			     FIELD_PREP(IDMA_ROTATION_MASK, rot_val) |
 			     (cfg.afbc ? IDMA_AFBC_EN : 0);
 		cfg.src_offset = (src_y << 16) | src_x;
 		cfg.src_size = ((cfg.afbc ? ALIGN(fb->height, 16) : fb->height) << 16) |
-			       (fb->pitches[0] / 4);
+			       (is_yuv ? fb->pitches[0] : (fb->pitches[0] / 4));
 		cfg.img_size = (src_h << 16) | src_w;
-		cfg.dpp_in_con = fb->format->has_alpha ? DPP_ALPHA_SEL : 0;
+		cfg.dpp_img_size = (dpp_h << 16) | dpp_w;
+		cfg.scaled_size = (dst_h << 16) | dst_w;
+		cfg.h_ratio = dp->has_scaler ?
+			      (u32)div_u64((u64)dpp_w << 20, dst_w) : DPP_RATIO_1TO1;
+		cfg.v_ratio = dp->has_scaler ?
+			      (u32)div_u64((u64)dpp_h << 20, dst_h) : DPP_RATIO_1TO1;
+		cfg.dpp_in_con = is_yuv ? DPP_IMG_FORMAT_YUV420_8P :
+				 (fb->format->has_alpha ? DPP_ALPHA_SEL : 0);
 		decon_build_win_blend(pst, win, fb->format->has_alpha,
 				      &cfg.win_ctrl0, &cfg.win_ctrl1);
 		cfg.win_start = (dst_y << 16) | dst_x;
@@ -829,7 +902,7 @@ static void decon_crtc_atomic_flush(struct drm_crtc *crtc,
 		path1 |= (dp->ch_id & 0x7U) << (4 * win);
 	}
 
-	if (path0) {
+	if (path0 || crtc->state->active) {
 		dk->cur_path0 = path0;
 		dk->cur_path1 = path1;
 		writel(path1, dk->decon + DECON_DATA_PATH_CONTROL_1);
@@ -838,7 +911,8 @@ static void decon_crtc_atomic_flush(struct drm_crtc *crtc,
 		       dk->decon + DECON_SHADOW_REG_UPDATE_REQ);
 		writel(DECON_SHADOW_GLOBAL | DECON_SHADOW_ALL_WINS,
 		       dk->decon + DECON_SHADOW_REG_UPDATE_REQ);
-		decon_trig_kick(dk, 2);
+		if (path0)
+			decon_trig_kick(dk, 2);
 	}
 
 	event = crtc->state->event;
@@ -941,6 +1015,15 @@ static const u32 decon_formats[] = {
 	DRM_FORMAT_ARGB8888,
 	DRM_FORMAT_XBGR8888,
 	DRM_FORMAT_ABGR8888,
+};
+
+static const u32 decon_yuv_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_ABGR8888,
+	DRM_FORMAT_NV12,
+	DRM_FORMAT_NV21,
 };
 
 static int decon_connector_get_modes(struct drm_connector *connector)
@@ -1377,6 +1460,8 @@ static int decon_probe(struct platform_device *pdev)
 		dp->ch_id = ch;
 		dp->has_afbc = decon_ch_descs[ch].has_afbc;
 		dp->has_scaler = decon_ch_descs[ch].has_scaler;
+		dp->has_yuv = decon_ch_descs[ch].has_yuv;
+		dp->has_rot = decon_ch_descs[ch].has_rot;
 		if (ch == 0) {
 			dp->idma = dk->idma;
 			dp->dpp = dk->dpp_gf0;
@@ -1472,8 +1557,10 @@ static int decon_probe(struct platform_device *pdev)
 		drm_plane_helper_add(&dp->base, &decon_plane_helper_funcs);
 		ret = drm_universal_plane_init(drm, &dp->base, BIT(0),
 					       &decon_plane_funcs,
-					       decon_formats,
-					       ARRAY_SIZE(decon_formats),
+					       dp->has_yuv ? decon_yuv_formats :
+							     decon_formats,
+					       dp->has_yuv ? ARRAY_SIZE(decon_yuv_formats) :
+							     ARRAY_SIZE(decon_formats),
 					       dp->has_afbc ? afbc_modifiers :
 							      linear_modifiers,
 					       ptype, NULL);
@@ -1487,6 +1574,10 @@ static int decon_probe(struct platform_device *pdev)
 			BIT(DRM_MODE_BLEND_PIXEL_NONE) |
 			BIT(DRM_MODE_BLEND_PREMULTI) |
 			BIT(DRM_MODE_BLEND_COVERAGE));
+		drm_plane_create_rotation_property(&dp->base, DRM_MODE_ROTATE_0,
+			DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y |
+			(dp->has_rot ? (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_180 |
+					DRM_MODE_ROTATE_270) : 0));
 		if (ch == 0)
 			drm_plane_enable_fb_damage_clips(&dp->base);
 		nr_planes++;

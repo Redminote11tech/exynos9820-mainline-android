@@ -28,6 +28,27 @@ static void panfrost_devfreq_update_utilization(struct panfrost_devfreq *pfdevfr
 	pfdevfreq->time_last_update = now;
 }
 
+static void panfrost_devfreq_update_mif(struct panfrost_devfreq *pfdevfreq,
+					unsigned long gpu_freq)
+{
+	unsigned long target_mif;
+
+	if (!pfdevfreq->mif_clk)
+		return;
+
+	if (gpu_freq <= 200000000UL)
+		target_mif = 845000000UL;
+	else if (gpu_freq <= 433000000UL)
+		target_mif = 1539000000UL;
+	else
+		target_mif = 2093000000UL;
+
+	if (target_mif != pfdevfreq->mif_rate) {
+		if (!clk_set_rate(pfdevfreq->mif_clk, target_mif))
+			pfdevfreq->mif_rate = target_mif;
+	}
+}
+
 static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 				   u32 flags)
 {
@@ -41,8 +62,10 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 	dev_pm_opp_put(opp);
 
 	err = dev_pm_opp_set_rate(dev, *freq);
-	if (!err)
+	if (!err) {
 		pfdev->pfdevfreq.current_frequency = *freq;
+		panfrost_devfreq_update_mif(&pfdev->pfdevfreq, *freq);
+	}
 
 	return err;
 }
@@ -207,6 +230,10 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	pfdevfreq->gov_data.upthreshold = 45;
 	pfdevfreq->gov_data.downdifferential = 10;
 
+	pfdevfreq->mif_clk = devm_clk_get_optional(dev, "bus_mif");
+	if (IS_ERR(pfdevfreq->mif_clk))
+		pfdevfreq->mif_clk = NULL;
+
 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
 					  DEVFREQ_GOV_SIMPLE_ONDEMAND,
 					  &pfdevfreq->gov_data);
@@ -255,6 +282,7 @@ void panfrost_devfreq_suspend(struct panfrost_device *pfdev)
 		return;
 
 	devfreq_suspend_device(pfdevfreq->devfreq);
+	panfrost_devfreq_update_mif(pfdevfreq, 0);
 }
 
 void panfrost_devfreq_record_busy(struct panfrost_devfreq *pfdevfreq)
