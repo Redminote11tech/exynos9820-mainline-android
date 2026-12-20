@@ -760,7 +760,8 @@
 
 		tmu_top: thermal-sensor@10090000 {
 			compatible = "samsung,exynos9820-tmu-top";
-			reg = <0x10090000 0x800>;
+			reg = <0x10090000 0x800>,
+			      <0x100a0000 0x800>;
 			clocks = <&cmu_peris CLK_GOUT_PERIS_TMU_TOP_PCLK>,
 				 <&cmu_peris CLK_GOUT_PERIS_TMU_SUB_PCLK>;
 			interrupts = <GIC_SPI 478 IRQ_TYPE_LEVEL_HIGH>;

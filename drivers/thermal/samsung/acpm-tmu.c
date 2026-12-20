@@ -11,6 +11,7 @@
 #include <linux/err.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
 #include <linux/interrupt.h>
+#include <linux/io.h>
 #include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -38,6 +39,49 @@
 				  EXYNOS_TMU_SENSOR(2))
 
 #define GS101_REG_INTPEND(i)		((i) * 0x50 + 0xf8)
+
+/* Exynos 9820 TMU_TOP (0x10090000) / TMU_SUB (0x100a0000) registers */
+#define EXYNOS9820_TMU_REG_TRIMINFO(p)		((p) * 4)
+#define EXYNOS9820_TMU_REG_CONTROL		0x50
+#define EXYNOS9820_TMU_REG_CONTROL1		0x54
+#define EXYNOS9820_TMU_REG_AVG_CON		0x58
+#define EXYNOS9820_TMU_REG_TRIM0		0x5c
+#define EXYNOS9820_TMU_REG_COUNTER_VALUE0	0x74
+#define EXYNOS9820_TMU_REG_COUNTER_VALUE1	0x78
+
+#define EXYNOS9820_TMU_REF_VOLTAGE_SHIFT	24
+#define EXYNOS9820_TMU_REF_VOLTAGE_MASK		0x1f
+#define EXYNOS9820_TMU_THERM_TRIP_EN_SHIFT	12
+#define EXYNOS9820_TMU_BUF_SLOPE_SEL_SHIFT	8
+#define EXYNOS9820_TMU_BUF_SLOPE_SEL_MASK	0xf
+#define EXYNOS9820_TMU_CORE_EN_SHIFT		0
+
+#define EXYNOS9820_TMU_LPI_MODE_SHIFT		10
+#define EXYNOS9820_TMU_LPI_MODE_MASK		0x1
+
+#define EXYNOS9820_TMU_AVG_CON_SHIFT		18
+#define EXYNOS9820_TMU_AVG_MODE_MASK		0x7
+#define EXYNOS9820_TMU_DEM_ENABLE		BIT(4)
+
+#define EXYNOS9820_TMU_T_BUF_VREF_SEL_SHIFT	18
+#define EXYNOS9820_TMU_T_BUF_VREF_SEL_MASK	0x1f
+#define EXYNOS9820_TMU_T_BUF_SLOPE_SEL_SHIFT	18
+#define EXYNOS9820_TMU_T_BUF_SLOPE_SEL_MASK	0xf
+#define EXYNOS9820_TMU_T_TRIM0_SHIFT		18
+#define EXYNOS9820_TMU_T_TRIM0_MASK		0xf
+
+#define EXYNOS9820_TMU_BGRI_TRIM_SHIFT		20
+#define EXYNOS9820_TMU_BGRI_TRIM_MASK		0xf
+#define EXYNOS9820_TMU_VREF_TRIM_SHIFT		12
+#define EXYNOS9820_TMU_VREF_TRIM_MASK		0xf
+#define EXYNOS9820_TMU_VBEI_TRIM_SHIFT		8
+#define EXYNOS9820_TMU_VBEI_TRIM_MASK		0xf
+
+#define EXYNOS9820_TMU_EN_TEMP_SEN_OFF_SHIFT	0
+#define EXYNOS9820_TMU_EN_TEMP_SEN_OFF_MASK	0xffff
+#define EXYNOS9820_TMU_CLK_SENSE_ON_SHIFT	16
+#define EXYNOS9820_TMU_CLK_SENSE_ON_MASK	0xffff
+#define EXYNOS9820_TMU_TEM1051X_SENSE_VALUE	0x028a
 
 enum {
 	P0_INTPEND,
@@ -77,11 +121,14 @@ struct acpm_tmu_priv {
 	struct acpm_handle *handle;
 	struct device *dev;
 	struct clk_bulk_data *clks;
+	void __iomem *top_base;
+	void __iomem *sub_base;
 	int num_clks;
 	unsigned int mbox_chan_id;
 	unsigned int num_sensors;
 	int irq;
 	bool polling_mode;
+	bool exynos9820_hw_init;
 	struct acpm_tmu_sensor sensors[] __counted_by(num_sensors);
 };
 
@@ -90,6 +137,7 @@ struct acpm_tmu_driver_data {
 	const struct acpm_tmu_sensor_group *sensor_groups;
 	unsigned int num_sensor_groups;
 	unsigned int mbox_chan_id;
+	bool exynos9820_hw_init;
 };
 
 #define ACPM_TMU_SENSOR_GROUP(_mask, _id)		\
@@ -150,7 +198,104 @@ static const struct acpm_tmu_driver_data acpm_tmu_exynos9820 = {
 	.sensor_groups = exynos9820_sensor_groups,
 	.num_sensor_groups = ARRAY_SIZE(exynos9820_sensor_groups),
 	.mbox_chan_id = 9,
+	.exynos9820_hw_init = true,
 };
+
+static void exynos9820_tmu_hw_config_block(void __iomem *base, bool on,
+					   u32 bgri_trim, u32 vref_trim,
+					   u32 vbei_trim)
+{
+	u32 trim, ctrl, con1, avgc, counter;
+	u32 vref_sel, slope_sel, avg_mode;
+
+	ctrl = readl(base + EXYNOS9820_TMU_REG_CONTROL);
+	ctrl &= ~(BIT(EXYNOS9820_TMU_THERM_TRIP_EN_SHIFT) |
+		  BIT(EXYNOS9820_TMU_CORE_EN_SHIFT));
+	writel(ctrl, base + EXYNOS9820_TMU_REG_CONTROL);
+
+	if (!on)
+		return;
+
+	trim = readl(base + EXYNOS9820_TMU_REG_TRIMINFO(0));
+	vref_sel = (trim >> EXYNOS9820_TMU_T_BUF_VREF_SEL_SHIFT) &
+		   EXYNOS9820_TMU_T_BUF_VREF_SEL_MASK;
+
+	trim = readl(base + EXYNOS9820_TMU_REG_TRIMINFO(1));
+	slope_sel = (trim >> EXYNOS9820_TMU_T_BUF_SLOPE_SEL_SHIFT) &
+		    EXYNOS9820_TMU_T_BUF_SLOPE_SEL_MASK;
+
+	trim = readl(base + EXYNOS9820_TMU_REG_TRIMINFO(2));
+	avg_mode = (trim >> EXYNOS9820_TMU_AVG_CON_SHIFT) &
+		   EXYNOS9820_TMU_AVG_MODE_MASK;
+
+	ctrl &= ~(EXYNOS9820_TMU_REF_VOLTAGE_MASK <<
+		  EXYNOS9820_TMU_REF_VOLTAGE_SHIFT);
+	ctrl &= ~(EXYNOS9820_TMU_BUF_SLOPE_SEL_MASK <<
+		  EXYNOS9820_TMU_BUF_SLOPE_SEL_SHIFT);
+	ctrl |= vref_sel << EXYNOS9820_TMU_REF_VOLTAGE_SHIFT;
+	ctrl |= slope_sel << EXYNOS9820_TMU_BUF_SLOPE_SEL_SHIFT;
+	writel(ctrl, base + EXYNOS9820_TMU_REG_CONTROL);
+
+	con1 = readl(base + EXYNOS9820_TMU_REG_CONTROL1);
+	con1 &= ~(EXYNOS9820_TMU_LPI_MODE_MASK << EXYNOS9820_TMU_LPI_MODE_SHIFT);
+	writel(con1, base + EXYNOS9820_TMU_REG_CONTROL1);
+
+	avgc = readl(base + EXYNOS9820_TMU_REG_AVG_CON);
+	avgc &= ~(EXYNOS9820_TMU_AVG_MODE_MASK | EXYNOS9820_TMU_DEM_ENABLE);
+	if (avg_mode)
+		avgc |= avg_mode | EXYNOS9820_TMU_DEM_ENABLE;
+	writel(avgc, base + EXYNOS9820_TMU_REG_AVG_CON);
+
+	counter = readl(base + EXYNOS9820_TMU_REG_COUNTER_VALUE0);
+	counter &= ~(EXYNOS9820_TMU_EN_TEMP_SEN_OFF_MASK <<
+		     EXYNOS9820_TMU_EN_TEMP_SEN_OFF_SHIFT);
+	counter |= EXYNOS9820_TMU_TEM1051X_SENSE_VALUE <<
+		   EXYNOS9820_TMU_EN_TEMP_SEN_OFF_SHIFT;
+	writel(counter, base + EXYNOS9820_TMU_REG_COUNTER_VALUE0);
+
+	counter = readl(base + EXYNOS9820_TMU_REG_COUNTER_VALUE1);
+	counter &= ~(EXYNOS9820_TMU_CLK_SENSE_ON_MASK <<
+		     EXYNOS9820_TMU_CLK_SENSE_ON_SHIFT);
+	counter |= EXYNOS9820_TMU_TEM1051X_SENSE_VALUE <<
+		   EXYNOS9820_TMU_CLK_SENSE_ON_SHIFT;
+	writel(counter, base + EXYNOS9820_TMU_REG_COUNTER_VALUE1);
+
+	ctrl = readl(base + EXYNOS9820_TMU_REG_TRIM0);
+	ctrl &= ~(EXYNOS9820_TMU_BGRI_TRIM_MASK << EXYNOS9820_TMU_BGRI_TRIM_SHIFT);
+	ctrl &= ~(EXYNOS9820_TMU_VREF_TRIM_MASK << EXYNOS9820_TMU_VREF_TRIM_SHIFT);
+	ctrl &= ~(EXYNOS9820_TMU_VBEI_TRIM_MASK << EXYNOS9820_TMU_VBEI_TRIM_SHIFT);
+	ctrl |= bgri_trim << EXYNOS9820_TMU_BGRI_TRIM_SHIFT;
+	ctrl |= vref_trim << EXYNOS9820_TMU_VREF_TRIM_SHIFT;
+	ctrl |= vbei_trim << EXYNOS9820_TMU_VBEI_TRIM_SHIFT;
+	writel(ctrl, base + EXYNOS9820_TMU_REG_TRIM0);
+
+	ctrl = readl(base + EXYNOS9820_TMU_REG_CONTROL);
+	ctrl |= BIT(EXYNOS9820_TMU_CORE_EN_SHIFT);
+	writel(ctrl, base + EXYNOS9820_TMU_REG_CONTROL);
+}
+
+static void exynos9820_tmu_hw_control(struct acpm_tmu_priv *priv, bool on)
+{
+	u32 bgri_trim = 0, vref_trim = 0, vbei_trim = 0;
+
+	if (!priv->top_base)
+		return;
+
+	if (on) {
+		bgri_trim = (readl(priv->top_base + EXYNOS9820_TMU_REG_TRIMINFO(3)) >>
+			     EXYNOS9820_TMU_T_TRIM0_SHIFT) & EXYNOS9820_TMU_T_TRIM0_MASK;
+		vref_trim = (readl(priv->top_base + EXYNOS9820_TMU_REG_TRIMINFO(4)) >>
+			     EXYNOS9820_TMU_T_TRIM0_SHIFT) & EXYNOS9820_TMU_T_TRIM0_MASK;
+		vbei_trim = (readl(priv->top_base + EXYNOS9820_TMU_REG_TRIMINFO(5)) >>
+			     EXYNOS9820_TMU_T_TRIM0_SHIFT) & EXYNOS9820_TMU_T_TRIM0_MASK;
+	}
+
+	exynos9820_tmu_hw_config_block(priv->top_base, on,
+				       bgri_trim, vref_trim, vbei_trim);
+	if (priv->sub_base)
+		exynos9820_tmu_hw_config_block(priv->sub_base, on,
+					       bgri_trim, vref_trim, vbei_trim);
+}
 
 static int acpm_tmu_op_tz_control(struct acpm_tmu_sensor *sensor, bool on)
 {
@@ -487,6 +632,18 @@ static int acpm_tmu_probe(struct platform_device *pdev)
 		if (priv->irq < 0)
 			return dev_err_probe(dev, priv->irq,
 					     "Failed to get irq\n");
+	} else if (data->exynos9820_hw_init) {
+		priv->exynos9820_hw_init = true;
+		priv->top_base = devm_platform_ioremap_resource(pdev, 0);
+		if (IS_ERR(priv->top_base))
+			return dev_err_probe(dev, PTR_ERR(priv->top_base),
+					     "Failed to ioremap TMU_TOP\n");
+
+		priv->sub_base = devm_platform_ioremap_resource(pdev, 1);
+		if (IS_ERR(priv->sub_base)) {
+			dev_warn(dev, "TMU_SUB resource not available\n");
+			priv->sub_base = NULL;
+		}
 	}
 
 	ret = devm_clk_bulk_get_all(dev, &priv->clks);
@@ -504,6 +661,9 @@ static int acpm_tmu_probe(struct platform_device *pdev)
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to resume device\n");
+
+	if (priv->exynos9820_hw_init)
+		exynos9820_tmu_hw_control(priv, true);
 
 	ret = acpm_handle->ops->tmu.init(acpm_handle, priv->mbox_chan_id);
 	if (ret) {
@@ -603,6 +763,14 @@ static int acpm_tmu_suspend(struct device *dev)
 	if (ret)
 		goto err_restore_sensors;
 
+	if (priv->exynos9820_hw_init) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (!ret) {
+			exynos9820_tmu_hw_control(priv, false);
+			pm_runtime_put_sync(dev);
+		}
+	}
+
 	/* APB clock not required for this specific msg */
 	ret = ops->suspend(handle, priv->mbox_chan_id);
 	if (ret)
@@ -644,6 +812,14 @@ static int acpm_tmu_resume(struct device *dev)
 	ret = pm_runtime_force_resume(dev);
 	if (ret)
 		goto err_suspend_acpm;
+
+	if (priv->exynos9820_hw_init) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (!ret) {
+			exynos9820_tmu_hw_control(priv, true);
+			pm_runtime_put_autosuspend(dev);
+		}
+	}
 
 	ret = acpm_tmu_control(priv, true, true);
 	if (ret)
