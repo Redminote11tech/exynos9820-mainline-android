@@ -26,9 +26,13 @@
 #include <linux/soc/samsung/exynos-pmu.h>
 
 #include <drm/clients/drm_client_setup.h>
+#include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fourcc.h>
@@ -38,6 +42,7 @@
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_plane.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
@@ -58,29 +63,66 @@
 #define DECON_BLENDER_BG_IMAGE_SIZE_0	0x0200
 #define DECON_DATA_PATH_CONTROL_0	0x0214
 #define DECON_DATA_PATH_CONTROL_1	0x0218
+#define DECON_WIN_CONTROL_0(w)		(0x1000 + (w) * 0x30)
+#define DECON_WIN_CONTROL_1(w)		(0x1004 + (w) * 0x30)
+#define DECON_WIN_START_POS(w)		(0x1008 + (w) * 0x30)
+#define DECON_WIN_END_POS(w)		(0x100c + (w) * 0x30)
+#define DECON_WIN_START_TIME_CTRL(w)	(0x1018 + (w) * 0x30)
 #define DECON_NR_WINDOWS		6
+#define DECON_SHADOW_ALL_WINS		0x3f
 
-/* GF0 IDMA registers */
+/* IDMA registers (per channel: GF0, VGRFS, GF1, VGF, VG, VGS) */
+#define IDMA_ENABLE			0x0000
+#define IDMA_SRAM_CLOCK_GATE_EN		BIT(9)
 #define IDMA_IRQ			0x0004
+#define IDMA_ALL_IRQ_CLEAR		(0x3fb << 16)
+#define IDMA_ALL_IRQ_MASK		(0x3fb << 1)
 #define IDMA_IRQ_AFBC_CONFLICT		BIT(25)
 #define IDMA_IRQ_AFBC_TIMEOUT		BIT(23)
 #define IDMA_IRQ_RECOVERY_START		BIT(22)
 #define IDMA_IN_CON			0x0008
 #define IDMA_IMG_FORMAT			GENMASK(16, 11)
+#define IDMA_ROTATION_MASK		GENMASK(10, 8)
 #define IDMA_AFBC_EN			BIT(7)
+#define IDMA_BLOCK_EN			BIT(3)
+#define IDMA_OUT_CON			0x000c
+#define IDMA_OUT_FRAME_ALPHA_MAX	(0xff << 24)
 #define IDMA_FMT_ARGB8888		0
 #define IDMA_FMT_ABGR8888		1
 #define IDMA_FMT_XRGB8888		4
 #define IDMA_FMT_XBGR8888		5
 #define IDMA_SRC_SIZE			0x0010
+#define IDMA_SRC_OFFSET			0x0014
 #define IDMA_IMG_SIZE			0x0018
 #define IDMA_IN_BASE_ADDR_Y		0x0040
 #define IDMA_IN_BASE_ADDR_C		0x0044
+#define IDMA_DYNAMIC_GATING_EN		0x0058
 #define IDMA_RECOVERY_CTRL		0x005c
 #define IDMA_RECOVERY_EN		BIT(0)
 #define IDMA_CFG_ERR_STATE		0x0870
 
+/* DPP registers (per channel) */
+#define DPP_ENABLE			0x0000
+#define DPP_ALL_CLOCK_GATE_MASK		(0x7 << 8)
+#define DPP_IRQ				0x0004
+#define DPP_ALL_IRQ_CLEAR		(0x21 << 16)
+#define DPP_ALL_IRQ_MASK		(0x21 << 1)
+#define DPP_IN_CON			0x0008
+#define DPP_ALPHA_SEL			BIT(3)
+#define DPP_IMG_SIZE			0x0018
+#define DPP_SCALED_IMG_SIZE		0x002c
+#define DPP_MAIN_H_RATIO		0x0044
+#define DPP_MAIN_V_RATIO		0x0048
+#define DPP_RATIO_1TO1			0x100000
+#define DPP_V_COEF(n, s, x)		(0x200 + (n) * 4 + (s) * 0x24 + (x) * 0x200)
+#define DPP_H_COEF(n, s, x)		(0x290 + (n) * 4 + (s) * 0x24 + (x) * 0x200)
+#define DPP_DYNAMIC_GATING_EN		0x0a54
+#define DPP_LINECNT_CON			0x0d00
+
 /* DPU_DMA common registers (idma_com = 0x19070000) */
+#define DPU_DMA_QOS_LUT07_00		0x0070
+#define DPU_DMA_QOS_LUT15_08		0x0074
+#define DPU_DMA_QOS_DEFAULT		0x44444444
 #define DPU_DMA_RECOVERY_NUM_CTRL	0x0080
 #define DPU_DMA_INIT_RCV_NUM		630000
 
@@ -138,10 +180,55 @@ struct decon_reg_val {
 #define S6E3HA9_AOR_BRIGHTEST		0x0014
 #define S6E3HA9_MAX_BRIGHTNESS		255
 
+struct decon_ch_desc {
+	const char *idma_name;
+	const char *dpp_name;
+	bool has_afbc;
+	bool has_scaler;
+};
+
+static const struct decon_ch_desc decon_ch_descs[DECON_NR_WINDOWS] = {
+	[0] = { "idma-gf0",   "dpp-gf0",   true,  false },
+	[1] = { "idma-vgrfs", "dpp-vgrfs", true,  true  },
+	[2] = { "idma-gf1",   "dpp-gf1",   true,  false },
+	[3] = { "idma-vgf",   "dpp-vgf",   true,  false },
+	[4] = { "idma-vg",    "dpp-vg",    false, false },
+	[5] = { "idma-vgs",   "dpp-vgs",   false, true  },
+};
+
+struct decon_plane {
+	struct drm_plane base;
+	unsigned int ch_id;
+	void __iomem *idma;
+	void __iomem *dpp;
+	bool has_afbc;
+	bool has_scaler;
+	bool present;
+	u32 default_in_con;
+};
+
+struct decon_win_cfg {
+	bool enabled;
+	unsigned int ch_id;
+	u32 base;
+	u32 in_con;
+	u32 src_size;
+	u32 src_offset;
+	u32 img_size;
+	u32 dpp_in_con;
+	u32 win_ctrl0;
+	u32 win_ctrl1;
+	u32 win_start;
+	u32 win_end;
+	bool afbc;
+};
+
 struct decon_kms {
 	struct drm_device drm;
-	struct drm_simple_display_pipe pipe;
+	struct drm_crtc crtc;
+	struct drm_encoder encoder;
 	struct drm_connector connector;
+	struct decon_plane planes[DECON_NR_WINDOWS];
 
 	void __iomem *decon;
 	void __iomem *idma;
@@ -175,10 +262,9 @@ struct decon_kms {
 	u32 boot_base;
 	u32 boot_in_con;
 	u32 boot_src_size;
-	u32 cur_base;
-	u32 cur_in_con;
-	u32 cur_src_size;
-	bool cur_afbc;
+	struct decon_win_cfg cur_wins[DECON_NR_WINDOWS];
+	u32 cur_path0;
+	u32 cur_path1;
 
 	/* S-Boot register snapshots for SYS_SLEEP (BLK_DPU power-cycle) restore */
 	bool has_snapshot;
@@ -362,91 +448,183 @@ static void decon_trig_idle(struct decon_kms *dk)
 	spin_unlock(&dk->trig_lock);
 }
 
-static void decon_scanout(struct decon_kms *dk, u32 base, u32 in_con,
-			  u32 src_size, bool afbc)
+static const s16 decon_h_coef_1to1[9][8] = {
+	{  0,   0,   0, 512,   0,   0,   0,   0 },
+	{ -2,   8, -25, 509,  30,  -9,   2,  -1 },
+	{ -4,  14, -46, 499,  64, -19,   5,  -1 },
+	{ -5,  20, -62, 482, 101, -30,   8,  -2 },
+	{ -6,  23, -73, 458, 142, -41,  12,  -3 },
+	{ -6,  25, -80, 429, 185, -53,  15,  -3 },
+	{ -6,  26, -83, 395, 228, -63,  19,  -4 },
+	{ -6,  25, -82, 357, 273, -71,  21,  -5 },
+	{ -5,  23, -78, 316, 316, -78,  23,  -5 },
+};
+
+static const s16 decon_v_coef_1to1[9][4] = {
+	{   0, 512,   0,   0 },
+	{ -15, 508,  20,  -1 },
+	{ -25, 495,  45,  -3 },
+	{ -31, 473,  75,  -5 },
+	{ -33, 443, 110,  -8 },
+	{ -33, 408, 148, -11 },
+	{ -31, 367, 190, -14 },
+	{ -27, 324, 234, -19 },
+	{ -23, 279, 279, -23 },
+};
+
+static inline struct decon_plane *to_decon_plane(struct drm_plane *p)
 {
+	return container_of(p, struct decon_plane, base);
+}
+
+static void decon_init_channel(struct decon_kms *dk, struct decon_plane *dp)
+{
+	int i, j, k;
+
+	if (!dp->present)
+		return;
+
+	if (dp->idma) {
+		writel(IDMA_ALL_IRQ_CLEAR | IDMA_ALL_IRQ_MASK,
+		       dp->idma + IDMA_IRQ);
+		rmw(dp->idma, IDMA_ENABLE, IDMA_SRAM_CLOCK_GATE_EN, 0);
+		writel(0, dp->idma + IDMA_DYNAMIC_GATING_EN);
+		writel(IDMA_OUT_FRAME_ALPHA_MAX, dp->idma + IDMA_OUT_CON);
+	}
+
+	if (dp->dpp) {
+		writel(DPP_ALL_IRQ_CLEAR | DPP_ALL_IRQ_MASK,
+		       dp->dpp + DPP_IRQ);
+		rmw(dp->dpp, DPP_ENABLE, DPP_ALL_CLOCK_GATE_MASK, 0);
+		writel(0, dp->dpp + DPP_DYNAMIC_GATING_EN);
+		writel(1, dp->dpp + DPP_LINECNT_CON);
+
+		if (dp->has_scaler) {
+			writel(DPP_RATIO_1TO1, dp->dpp + DPP_MAIN_H_RATIO);
+			writel(DPP_RATIO_1TO1, dp->dpp + DPP_MAIN_V_RATIO);
+			for (i = 0; i < 9; i++) {
+				for (j = 0; j < 8; j++)
+					for (k = 0; k < 2; k++)
+						writel((u16)decon_h_coef_1to1[i][j],
+						       dp->dpp + DPP_H_COEF(i, j, k));
+				for (j = 0; j < 4; j++)
+					for (k = 0; k < 2; k++)
+						writel((u16)decon_v_coef_1to1[i][j],
+						       dp->dpp + DPP_V_COEF(i, j, k));
+			}
+		}
+	}
+}
+
+static void decon_init_all_channels(struct decon_kms *dk, bool include_ch0)
+{
+	unsigned int i;
+
+	if (dk->idma_com) {
+		writel(DPU_DMA_QOS_DEFAULT, dk->idma_com + DPU_DMA_QOS_LUT07_00);
+		writel(DPU_DMA_QOS_DEFAULT, dk->idma_com + DPU_DMA_QOS_LUT15_08);
+	}
+
+	for (i = include_ch0 ? 0 : 1; i < DECON_NR_WINDOWS; i++)
+		decon_init_channel(dk, &dk->planes[i]);
+}
+
+static void decon_apply_win_cfg(struct decon_kms *dk, unsigned int win,
+				const struct decon_win_cfg *cfg)
+{
+	struct decon_plane *dp = &dk->planes[cfg->ch_id];
+
+	if (!dp->present || !dp->idma)
+		return;
+
+	if (cfg->afbc) {
+		if (dk->idma_com)
+			writel(DPU_DMA_INIT_RCV_NUM,
+			       dk->idma_com + DPU_DMA_RECOVERY_NUM_CTRL);
+		writel(IDMA_RECOVERY_EN, dp->idma + IDMA_RECOVERY_CTRL);
+		writel(cfg->base, dp->idma + IDMA_IN_BASE_ADDR_C);
+	} else {
+		writel(0, dp->idma + IDMA_RECOVERY_CTRL);
+		writel(0, dp->idma + IDMA_IN_BASE_ADDR_C);
+	}
+
+	writel(cfg->in_con, dp->idma + IDMA_IN_CON);
+	writel(cfg->src_offset, dp->idma + IDMA_SRC_OFFSET);
+	writel(cfg->src_size, dp->idma + IDMA_SRC_SIZE);
+	writel(cfg->img_size, dp->idma + IDMA_IMG_SIZE);
+	writel(cfg->base, dp->idma + IDMA_IN_BASE_ADDR_Y);
+
+	if (dp->dpp) {
+		writel(cfg->img_size, dp->dpp + DPP_IMG_SIZE);
+		writel(cfg->dpp_in_con, dp->dpp + DPP_IN_CON);
+		if (dp->has_scaler) {
+			writel(cfg->img_size, dp->dpp + DPP_SCALED_IMG_SIZE);
+			writel(DPP_RATIO_1TO1, dp->dpp + DPP_MAIN_H_RATIO);
+			writel(DPP_RATIO_1TO1, dp->dpp + DPP_MAIN_V_RATIO);
+		}
+	}
+
+	writel(cfg->win_ctrl0, dk->decon + DECON_WIN_CONTROL_0(win));
+	writel(cfg->win_ctrl1, dk->decon + DECON_WIN_CONTROL_1(win));
+	writel(cfg->win_start, dk->decon + DECON_WIN_START_POS(win));
+	writel(cfg->win_end, dk->decon + DECON_WIN_END_POS(win));
+	writel(0, dk->decon + DECON_WIN_START_TIME_CTRL(win));
+
+	if (cfg->afbc) {
+		u32 idma_irq = readl(dp->idma + IDMA_IRQ);
+
+		if (idma_irq & (IDMA_IRQ_AFBC_CONFLICT | IDMA_IRQ_AFBC_TIMEOUT |
+				IDMA_IRQ_RECOVERY_START)) {
+			drm_warn_once(&dk->drm,
+				      "IDMA%u AFBC error irq=0x%08x cfg_err=0x%08x\n",
+				      dp->ch_id, idma_irq,
+				      readl(dp->idma + IDMA_CFG_ERR_STATE));
+			writel(idma_irq, dp->idma + IDMA_IRQ);
+		}
+	}
+}
+
+static void decon_scanout_boot_fb(struct decon_kms *dk)
+{
+	struct decon_win_cfg cfg = {
+		.enabled = true,
+		.ch_id = 0,
+		.base = dk->boot_base,
+		.in_con = dk->boot_in_con & ~IDMA_AFBC_EN,
+		.src_size = dk->boot_src_size,
+		.src_offset = 0,
+		.img_size = (dk->height << 16) | dk->width,
+		.dpp_in_con = 0,
+		.win_ctrl0 = (0xffU << 24) | (0xffU << 16) | (0x1U << 8) | 0x2U,
+		.win_ctrl1 = 0,
+		.win_start = 0,
+		.win_end = ((dk->height - 1) << 16) | (dk->width - 1),
+		.afbc = false,
+	};
 	u32 val;
 
 	if (readl_poll_timeout(dk->decon + DECON_SHADOW_REG_UPDATE_REQ, val,
 			       !val, 100, 50000))
 		drm_warn_once(&dk->drm, "shadow update stuck: 0x%08x\n", val);
 
-	if (afbc)
-		in_con |= IDMA_AFBC_EN;
-	else
-		in_con &= ~IDMA_AFBC_EN;
+	memset(dk->cur_wins, 0, sizeof(dk->cur_wins));
+	dk->cur_wins[dk->win] = cfg;
+	dk->cur_path0 = BIT(4 * dk->win);
+	dk->cur_path1 = 0;
 
-	dk->cur_base = base;
-	dk->cur_in_con = in_con;
-	dk->cur_src_size = src_size;
-	dk->cur_afbc = afbc;
-
-	if (afbc) {
-		if (dk->idma_com)
-			writel(DPU_DMA_INIT_RCV_NUM,
-			       dk->idma_com + DPU_DMA_RECOVERY_NUM_CTRL);
-		writel(IDMA_RECOVERY_EN, dk->idma + IDMA_RECOVERY_CTRL);
-		writel(base, dk->idma + IDMA_IN_BASE_ADDR_C);
-	} else {
-		writel(0, dk->idma + IDMA_RECOVERY_CTRL);
-		writel(0, dk->idma + IDMA_IN_BASE_ADDR_C);
-	}
-
-	writel(in_con, dk->idma + IDMA_IN_CON);
-	writel(src_size, dk->idma + IDMA_SRC_SIZE);
-	writel(base, dk->idma + IDMA_IN_BASE_ADDR_Y);
-	writel(DECON_SHADOW_GLOBAL | BIT(dk->win),
+	decon_apply_win_cfg(dk, dk->win, &cfg);
+	writel(dk->cur_path1, dk->decon + DECON_DATA_PATH_CONTROL_1);
+	writel(dk->cur_path0, dk->decon + DECON_DATA_PATH_CONTROL_0);
+	writel(DECON_SHADOW_ALL_WINS, dk->decon + DECON_SHADOW_REG_UPDATE_REQ);
+	writel(DECON_SHADOW_GLOBAL | DECON_SHADOW_ALL_WINS,
 	       dk->decon + DECON_SHADOW_REG_UPDATE_REQ);
-
-	if (afbc) {
-		u32 idma_irq = readl(dk->idma + IDMA_IRQ);
-
-		if (idma_irq & (IDMA_IRQ_AFBC_CONFLICT | IDMA_IRQ_AFBC_TIMEOUT |
-				IDMA_IRQ_RECOVERY_START)) {
-			drm_warn_once(&dk->drm,
-				      "IDMA_GF0 AFBC error irq=0x%08x cfg_err=0x%08x\n",
-				      idma_irq,
-				      readl(dk->idma + IDMA_CFG_ERR_STATE));
-			writel(idma_irq, dk->idma + IDMA_IRQ);
-		}
-	}
-}
-
-static int decon_pipe_check(struct drm_simple_display_pipe *pipe,
-			    struct drm_plane_state *plane_state,
-			    struct drm_crtc_state *crtc_state)
-{
-	struct decon_kms *dk = to_decon(pipe->crtc.dev);
-	struct drm_framebuffer *fb = plane_state->fb;
-	int ret;
-
-	ret = drm_atomic_helper_check_plane_state(plane_state, crtc_state,
-						  DRM_PLANE_NO_SCALING,
-						  DRM_PLANE_NO_SCALING,
-						  false, false);
-	if (ret || !fb || !plane_state->visible)
-		return ret;
-
-	if (plane_state->src.x1 || plane_state->src.y1 ||
-	    fb->width < dk->width || fb->height < dk->height ||
-	    fb->pitches[0] % 4 || fb->pitches[0] / 4 > 0xffff)
-		return -EINVAL;
-
-	if (fb->modifier == DECON_AFBC_MODIFIER) {
-		if (!IS_ALIGNED(fb->pitches[0] / 4, 16))
-			return -EINVAL;
-	} else if (fb->modifier != DRM_FORMAT_MOD_LINEAR) {
-		return -EINVAL;
-	}
-
-	return 0;
 }
 
 static u32 decon_idma_format(u32 fourcc)
 {
 	/*
 	 * Android minigbm (gralloc.universal9820.so) labels RGBA_8888/RGBX_8888
-	 * buffers as DRM_FORMAT_ARGB8888/XRGB8888; swap R<->B in GF0 IDMA
+	 * buffers as DRM_FORMAT_ARGB8888/XRGB8888; swap R<->B in IDMA
 	 * hardware at zero CPU cost.
 	 */
 	switch (fourcc) {
@@ -462,28 +640,206 @@ static u32 decon_idma_format(u32 fourcc)
 	}
 }
 
-static void decon_pipe_update(struct drm_simple_display_pipe *pipe,
-			      struct drm_plane_state *old_state)
+static bool decon_plane_format_mod_supported(struct drm_plane *plane,
+					     u32 format, u64 modifier)
 {
-	struct decon_kms *dk = to_decon(pipe->crtc.dev);
-	struct drm_plane_state *state = pipe->plane.state;
-	struct drm_crtc *crtc = &pipe->crtc;
-	struct drm_pending_vblank_event *event;
-	struct drm_framebuffer *fb = state->fb;
-	unsigned long flags;
+	struct decon_plane *dp = to_decon_plane(plane);
 
-	if (fb && state->visible) {
-		dma_addr_t addr = drm_fb_dma_get_gem_addr(fb, state, 0);
-		u32 fmt = decon_idma_format(fb->format->format);
-		bool afbc = (fb->modifier == DECON_AFBC_MODIFIER);
+	if (modifier == DRM_FORMAT_MOD_LINEAR)
+		return true;
+	if (dp->has_afbc && modifier == DECON_AFBC_MODIFIER)
+		return true;
+	return false;
+}
 
-		decon_scanout(dk, lower_32_bits(addr),
-			      (dk->boot_in_con & ~IDMA_IMG_FORMAT) |
-			      FIELD_PREP(IDMA_IMG_FORMAT, fmt),
-			      (dk->height << 16) | (fb->pitches[0] / 4),
-			      afbc);
+static int decon_plane_atomic_check(struct drm_plane *plane,
+				    struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *plane_state =
+		drm_atomic_get_new_plane_state(state, plane);
+	struct decon_plane *dp = to_decon_plane(plane);
+	struct drm_crtc_state *crtc_state;
+	struct drm_framebuffer *fb = plane_state->fb;
+	u32 src_x, src_y, src_w, src_h;
+	int ret;
+
+	if (!plane_state->crtc || !fb)
+		return 0;
+
+	crtc_state = drm_atomic_get_new_crtc_state(state, plane_state->crtc);
+	if (!crtc_state)
+		return -EINVAL;
+
+	ret = drm_atomic_helper_check_plane_state(plane_state, crtc_state,
+						  DRM_PLANE_NO_SCALING,
+						  DRM_PLANE_NO_SCALING,
+						  true, true);
+	if (ret || !plane_state->visible)
+		return ret;
+
+	src_x = plane_state->src.x1 >> 16;
+	src_y = plane_state->src.y1 >> 16;
+	src_w = drm_rect_width(&plane_state->src) >> 16;
+	src_h = drm_rect_height(&plane_state->src) >> 16;
+
+	if (src_w < 16 || src_h < 16 ||
+	    fb->pitches[0] % 4 || fb->pitches[0] / 4 > 0xffff)
+		return -EINVAL;
+
+	if (fb->modifier == DECON_AFBC_MODIFIER) {
+		if (!dp->has_afbc || src_x || src_y ||
+		    !IS_ALIGNED(fb->pitches[0] / 4, 16) ||
+		    !IS_ALIGNED(src_w, 16) || !IS_ALIGNED(src_h, 16))
+			return -EINVAL;
+	} else if (fb->modifier != DRM_FORMAT_MOD_LINEAR) {
+		return -EINVAL;
 	}
-	decon_trig_kick(dk, 2);
+
+	return 0;
+}
+
+static void decon_plane_atomic_update(struct drm_plane *plane,
+				      struct drm_atomic_commit *state)
+{
+	/* All active planes are programmed and latched together in crtc atomic_flush */
+}
+
+static const struct drm_plane_helper_funcs decon_plane_helper_funcs = {
+	.prepare_fb = drm_gem_plane_helper_prepare_fb,
+	.atomic_check = decon_plane_atomic_check,
+	.atomic_update = decon_plane_atomic_update,
+};
+
+static const struct drm_plane_funcs decon_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	.reset = drm_atomic_helper_plane_reset,
+	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+	.format_mod_supported = decon_plane_format_mod_supported,
+};
+
+static void decon_build_win_blend(const struct drm_plane_state *st,
+				  unsigned int win, bool has_pixel_alpha,
+				  u32 *ctrl0, u32 *ctrl1)
+{
+	u8 alpha = st->alpha >> 8;
+	bool use_plane_alpha = (alpha < 0xff);
+	u16 blend = st->pixel_blend_mode;
+	u32 func = 0x1; /* PD_FUNC_COPY */
+	u32 c1 = 0;
+	u8 a0 = 0xff, a1 = 0xff;
+
+	if (win > 0 && (blend != DRM_MODE_BLEND_PIXEL_NONE || use_plane_alpha)) {
+		if (blend == DRM_MODE_BLEND_COVERAGE) {
+			if (use_plane_alpha) {
+				func = 0xd;
+				a0 = alpha;
+				a1 = 0x00;
+				c1 = 0x0a0b0a0b;
+			} else if (has_pixel_alpha) {
+				func = 0xd;
+				c1 = 0x02030203;
+			}
+		} else {
+			/* PREMULTI or PIXEL_NONE with plane alpha */
+			if (use_plane_alpha) {
+				func = 0xd;
+				a0 = alpha;
+				a1 = 0x00;
+				c1 = 0x060b060b;
+			} else if (has_pixel_alpha) {
+				func = 0xd;
+				c1 = 0x01030103;
+			}
+		}
+	}
+
+	*ctrl0 = ((u32)a1 << 24) | ((u32)a0 << 16) | (func << 8) | 0x2U;
+	*ctrl1 = c1;
+}
+
+static void decon_crtc_atomic_flush(struct drm_crtc *crtc,
+				    struct drm_atomic_commit *state)
+{
+	struct decon_kms *dk = to_decon(crtc->dev);
+	struct drm_pending_vblank_event *event;
+	u32 path0 = 0, path1 = 0, val;
+	unsigned long flags;
+	unsigned int i;
+
+	if (readl_poll_timeout(dk->decon + DECON_SHADOW_REG_UPDATE_REQ, val,
+			       !val, 100, 50000))
+		drm_warn_once(&dk->drm, "shadow update stuck: 0x%08x\n", val);
+
+	memset(dk->cur_wins, 0, sizeof(dk->cur_wins));
+
+	for (i = 0; i < DECON_NR_WINDOWS; i++) {
+		struct decon_plane *dp = &dk->planes[i];
+		struct drm_plane_state *pst;
+		struct drm_framebuffer *fb;
+		struct decon_win_cfg cfg = { 0 };
+		dma_addr_t addr;
+		unsigned int win;
+		u32 src_x, src_y, src_w, src_h;
+		u32 dst_x, dst_y, dst_w, dst_h;
+		u32 fmt;
+
+		if (!dp->present)
+			continue;
+
+		pst = dp->base.state;
+		if (!pst || pst->crtc != crtc || !pst->fb || !pst->visible)
+			continue;
+
+		fb = pst->fb;
+		win = min_t(unsigned int, pst->normalized_zpos, DECON_NR_WINDOWS - 1);
+		addr = drm_fb_dma_get_gem_addr(fb, pst, 0);
+		fmt = decon_idma_format(fb->format->format);
+		src_x = pst->src.x1 >> 16;
+		src_y = pst->src.y1 >> 16;
+		src_w = drm_rect_width(&pst->src) >> 16;
+		src_h = drm_rect_height(&pst->src) >> 16;
+		dst_x = pst->dst.x1;
+		dst_y = pst->dst.y1;
+		dst_w = drm_rect_width(&pst->dst);
+		dst_h = drm_rect_height(&pst->dst);
+
+		cfg.enabled = true;
+		cfg.ch_id = dp->ch_id;
+		cfg.base = lower_32_bits(addr);
+		cfg.afbc = (fb->modifier == DECON_AFBC_MODIFIER);
+		cfg.in_con = (dp->default_in_con & ~(IDMA_IMG_FORMAT |
+			      IDMA_ROTATION_MASK | IDMA_AFBC_EN | IDMA_BLOCK_EN)) |
+			     FIELD_PREP(IDMA_IMG_FORMAT, fmt) |
+			     (cfg.afbc ? IDMA_AFBC_EN : 0);
+		cfg.src_offset = (src_y << 16) | src_x;
+		cfg.src_size = (fb->height << 16) | (fb->pitches[0] / 4);
+		cfg.img_size = (src_h << 16) | src_w;
+		cfg.dpp_in_con = fb->format->has_alpha ? DPP_ALPHA_SEL : 0;
+		decon_build_win_blend(pst, win, fb->format->has_alpha,
+				      &cfg.win_ctrl0, &cfg.win_ctrl1);
+		cfg.win_start = (dst_y << 16) | dst_x;
+		cfg.win_end = ((dst_y + dst_h - 1) << 16) | (dst_x + dst_w - 1);
+
+		dk->cur_wins[win] = cfg;
+		decon_apply_win_cfg(dk, win, &cfg);
+		path0 |= BIT(4 * win);
+		path1 |= (dp->ch_id & 0x7U) << (4 * win);
+	}
+
+	if (path0) {
+		dk->cur_path0 = path0;
+		dk->cur_path1 = path1;
+		writel(path1, dk->decon + DECON_DATA_PATH_CONTROL_1);
+		writel(path0, dk->decon + DECON_DATA_PATH_CONTROL_0);
+		writel(DECON_SHADOW_ALL_WINS,
+		       dk->decon + DECON_SHADOW_REG_UPDATE_REQ);
+		writel(DECON_SHADOW_GLOBAL | DECON_SHADOW_ALL_WINS,
+		       dk->decon + DECON_SHADOW_REG_UPDATE_REQ);
+		decon_trig_kick(dk, 2);
+	}
 
 	event = crtc->state->event;
 	if (!event)
@@ -498,17 +854,16 @@ static void decon_pipe_update(struct drm_simple_display_pipe *pipe,
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 }
 
-static void decon_pipe_enable(struct drm_simple_display_pipe *pipe,
-			      struct drm_crtc_state *crtc_state,
-			      struct drm_plane_state *plane_state)
+static void decon_crtc_atomic_enable(struct drm_crtc *crtc,
+				     struct drm_atomic_commit *state)
 {
-	struct decon_kms *dk = to_decon(pipe->crtc.dev);
+	struct decon_kms *dk = to_decon(crtc->dev);
 	const struct drm_vblank_crtc_config config = {
 		.offdelay_ms = 5000,
 		.disable_immediate = true,
 	};
 
-	drm_crtc_vblank_on_config(&pipe->crtc, &config);
+	drm_crtc_vblank_on_config(crtc, &config);
 	if (dk->dsim) {
 		mutex_lock(&dk->dsi_lock);
 		s6e3ha9_set_display_locked(dk, true);
@@ -519,11 +874,12 @@ static void decon_pipe_enable(struct drm_simple_display_pipe *pipe,
 	s6sy761_set_display_power(true);
 }
 
-static void decon_pipe_disable(struct drm_simple_display_pipe *pipe)
+static void decon_crtc_atomic_disable(struct drm_crtc *crtc,
+				      struct drm_atomic_commit *state)
 {
-	struct decon_kms *dk = to_decon(pipe->crtc.dev);
+	struct decon_kms *dk = to_decon(crtc->dev);
 
-	drm_crtc_vblank_off(&pipe->crtc);
+	drm_crtc_vblank_off(crtc);
 	if (dk->dsim) {
 		mutex_lock(&dk->dsi_lock);
 		s6e3ha9_set_display_locked(dk, false);
@@ -531,15 +887,15 @@ static void decon_pipe_disable(struct drm_simple_display_pipe *pipe)
 	}
 	memset(dk->boot_fb, 0, (size_t)dk->width * dk->height * 4);
 	wmb();
-	decon_scanout(dk, dk->boot_base, dk->boot_in_con, dk->boot_src_size, false);
+	decon_scanout_boot_fb(dk);
 	decon_trig_kick(dk, 2);
 	s6sy761_set_display_power(false);
 	exynos9820_sleep_defer_ms(2500);
 }
 
-static int decon_pipe_enable_vblank(struct drm_simple_display_pipe *pipe)
+static int decon_crtc_enable_vblank(struct drm_crtc *crtc)
 {
-	struct decon_kms *dk = to_decon(pipe->crtc.dev);
+	struct decon_kms *dk = to_decon(crtc->dev);
 	unsigned long flags;
 
 	spin_lock_irqsave(&dk->trig_lock, flags);
@@ -549,9 +905,9 @@ static int decon_pipe_enable_vblank(struct drm_simple_display_pipe *pipe)
 	return 0;
 }
 
-static void decon_pipe_disable_vblank(struct drm_simple_display_pipe *pipe)
+static void decon_crtc_disable_vblank(struct drm_crtc *crtc)
 {
-	struct decon_kms *dk = to_decon(pipe->crtc.dev);
+	struct decon_kms *dk = to_decon(crtc->dev);
 	unsigned long flags;
 
 	spin_lock_irqsave(&dk->trig_lock, flags);
@@ -559,13 +915,25 @@ static void decon_pipe_disable_vblank(struct drm_simple_display_pipe *pipe)
 	spin_unlock_irqrestore(&dk->trig_lock, flags);
 }
 
-static const struct drm_simple_display_pipe_funcs decon_pipe_funcs = {
-	.check = decon_pipe_check,
-	.update = decon_pipe_update,
-	.enable = decon_pipe_enable,
-	.disable = decon_pipe_disable,
-	.enable_vblank = decon_pipe_enable_vblank,
-	.disable_vblank = decon_pipe_disable_vblank,
+static const struct drm_crtc_helper_funcs decon_crtc_helper_funcs = {
+	.atomic_flush = decon_crtc_atomic_flush,
+	.atomic_enable = decon_crtc_atomic_enable,
+	.atomic_disable = decon_crtc_atomic_disable,
+};
+
+static const struct drm_crtc_funcs decon_crtc_funcs = {
+	.reset = drm_atomic_helper_crtc_reset,
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	.enable_vblank = decon_crtc_enable_vblank,
+	.disable_vblank = decon_crtc_disable_vblank,
+};
+
+static const struct drm_encoder_funcs decon_encoder_funcs = {
+	.destroy = drm_encoder_cleanup,
 };
 
 static const u32 decon_formats[] = {
@@ -625,7 +993,7 @@ static irqreturn_t decon_irq(int irq, void *data)
 		return IRQ_NONE;
 	writel(pend, dk->decon + DECON_INTERRUPT_PENDING);
 
-	drm_crtc_handle_vblank(&dk->pipe.crtc);
+	drm_crtc_handle_vblank(&dk->crtc);
 	decon_trig_idle(dk);
 	return IRQ_HANDLED;
 }
@@ -903,33 +1271,30 @@ static void decon_restore_cold(struct decon_kms *dk)
 	writel(0xffffffff, dk->dsim + DSIM_INTSRC);
 	writel(dk->saved_dsim_clk, dk->dsim + DSIM_CLK_CTRL);
 
-	/* 8. Restore IDMA_COMMON, DPP_GF0, IDMA_GF0 and active scanout buffer */
+	/* 8. Restore IDMA_COMMON, all IDMA/DPP channels, and active windows */
 	for (i = 0; i < dk->nr_saved_idma_com; i++)
 		writel(dk->saved_idma_com[i].val, dk->idma_com + dk->saved_idma_com[i].off);
 	for (i = 0; i < dk->nr_saved_dpp_gf0; i++)
 		writel(dk->saved_dpp_gf0[i].val, dk->dpp_gf0 + dk->saved_dpp_gf0[i].off);
 	for (i = 0; i < dk->nr_saved_idma; i++)
 		writel(dk->saved_idma[i].val, dk->idma + dk->saved_idma[i].off);
-	if (dk->cur_afbc) {
-		if (dk->idma_com)
-			writel(DPU_DMA_INIT_RCV_NUM,
-			       dk->idma_com + DPU_DMA_RECOVERY_NUM_CTRL);
-		writel(IDMA_RECOVERY_EN, dk->idma + IDMA_RECOVERY_CTRL);
-		writel(dk->cur_base, dk->idma + IDMA_IN_BASE_ADDR_C);
-	} else {
-		writel(0, dk->idma + IDMA_RECOVERY_CTRL);
-		writel(0, dk->idma + IDMA_IN_BASE_ADDR_C);
-	}
-	writel(dk->cur_in_con, dk->idma + IDMA_IN_CON);
-	writel(dk->cur_src_size, dk->idma + IDMA_SRC_SIZE);
-	writel(dk->cur_base, dk->idma + IDMA_IN_BASE_ADDR_Y);
+	decon_init_all_channels(dk, false);
 
-	/* 9. Restore DECON0, clear stale IRQs, start DECON0 and latch shadow regs */
+	/* 9. Restore DECON0, active windows, clear stale IRQs, start DECON0 and latch */
 	for (i = 0; i < dk->nr_saved_decon; i++)
 		writel(dk->saved_decon[i].val, dk->decon + dk->saved_decon[i].off);
+	for (i = 0; i < DECON_NR_WINDOWS; i++) {
+		if (dk->cur_wins[i].enabled)
+			decon_apply_win_cfg(dk, i, &dk->cur_wins[i]);
+	}
+	if (dk->cur_path0) {
+		writel(dk->cur_path1, dk->decon + DECON_DATA_PATH_CONTROL_1);
+		writel(dk->cur_path0, dk->decon + DECON_DATA_PATH_CONTROL_0);
+	}
 	writel(0xffffffff, dk->decon + DECON_INTERRUPT_PENDING);
 	writel(dk->saved_decon_gctl & ~BIT(28), dk->decon + DECON_GLOBAL_CONTROL);
-	writel(DECON_SHADOW_GLOBAL | BIT(dk->win),
+	writel(DECON_SHADOW_ALL_WINS, dk->decon + DECON_SHADOW_REG_UPDATE_REQ);
+	writel(DECON_SHADOW_GLOBAL | DECON_SHADOW_ALL_WINS,
 	       dk->decon + DECON_SHADOW_REG_UPDATE_REQ);
 	if (readl_poll_timeout(dk->decon + DECON_GLOBAL_CONTROL, val,
 			       val & BIT(4), 10, 20000))
@@ -1003,10 +1368,48 @@ static int decon_probe(struct platform_device *pdev)
 	ret = decon_check_handover(dk);
 	if (ret)
 		return ret;
-	dk->cur_base = dk->boot_base;
-	dk->cur_in_con = dk->boot_in_con;
-	dk->cur_src_size = dk->boot_src_size;
 	decon_snapshot_boot_state(dk);
+
+	/* Map all 6 IDMA/DPP hardware channels */
+	for (unsigned int ch = 0; ch < DECON_NR_WINDOWS; ch++) {
+		struct decon_plane *dp = &dk->planes[ch];
+
+		dp->ch_id = ch;
+		dp->has_afbc = decon_ch_descs[ch].has_afbc;
+		dp->has_scaler = decon_ch_descs[ch].has_scaler;
+		if (ch == 0) {
+			dp->idma = dk->idma;
+			dp->dpp = dk->dpp_gf0;
+			dp->present = true;
+			dp->default_in_con = dk->boot_in_con;
+		} else {
+			void __iomem *ch_idma = devm_platform_ioremap_resource_byname(
+				pdev, decon_ch_descs[ch].idma_name);
+			void __iomem *ch_dpp = devm_platform_ioremap_resource_byname(
+				pdev, decon_ch_descs[ch].dpp_name);
+
+			if (!IS_ERR(ch_idma) && !IS_ERR(ch_dpp)) {
+				dp->idma = ch_idma;
+				dp->dpp = ch_dpp;
+				dp->present = true;
+				dp->default_in_con = readl(ch_idma + IDMA_IN_CON);
+			}
+		}
+	}
+	decon_init_all_channels(dk, false);
+
+	dk->cur_wins[dk->win] = (struct decon_win_cfg){
+		.enabled = true,
+		.ch_id = 0,
+		.base = dk->boot_base,
+		.in_con = dk->boot_in_con,
+		.src_size = dk->boot_src_size,
+		.img_size = (dk->height << 16) | dk->width,
+		.win_ctrl0 = (0xffU << 24) | (0xffU << 16) | (0x1U << 8) | 0x2U,
+		.win_end = ((dk->height - 1) << 16) | (dk->width - 1),
+	};
+	dk->cur_path0 = BIT(4 * dk->win);
+	dk->cur_path1 = 0;
 
 	dk->width_mm = 70;
 	dk->height_mm = 147;
@@ -1044,7 +1447,62 @@ static int decon_probe(struct platform_device *pdev)
 	drm->mode_config.min_height = 480;
 	drm->mode_config.max_height = 4096;
 	drm->mode_config.preferred_depth = 24;
+	drm->mode_config.normalize_zpos = true;
 	drm->mode_config.funcs = &decon_mode_config_funcs;
+
+	static const u64 afbc_modifiers[] = {
+		DECON_AFBC_MODIFIER,
+		DRM_FORMAT_MOD_LINEAR,
+		DRM_FORMAT_MOD_INVALID,
+	};
+	static const u64 linear_modifiers[] = {
+		DRM_FORMAT_MOD_LINEAR,
+		DRM_FORMAT_MOD_INVALID,
+	};
+	unsigned int nr_planes = 0;
+
+	for (unsigned int ch = 0; ch < DECON_NR_WINDOWS; ch++) {
+		struct decon_plane *dp = &dk->planes[ch];
+		enum drm_plane_type ptype = (ch == 0) ? DRM_PLANE_TYPE_PRIMARY :
+							DRM_PLANE_TYPE_OVERLAY;
+
+		if (!dp->present)
+			continue;
+
+		drm_plane_helper_add(&dp->base, &decon_plane_helper_funcs);
+		ret = drm_universal_plane_init(drm, &dp->base, BIT(0),
+					       &decon_plane_funcs,
+					       decon_formats,
+					       ARRAY_SIZE(decon_formats),
+					       dp->has_afbc ? afbc_modifiers :
+							      linear_modifiers,
+					       ptype, NULL);
+		if (ret)
+			return ret;
+
+		drm_plane_create_zpos_property(&dp->base, ch, 0,
+					       DECON_NR_WINDOWS - 1);
+		drm_plane_create_alpha_property(&dp->base);
+		drm_plane_create_blend_mode_property(&dp->base,
+			BIT(DRM_MODE_BLEND_PIXEL_NONE) |
+			BIT(DRM_MODE_BLEND_PREMULTI) |
+			BIT(DRM_MODE_BLEND_COVERAGE));
+		if (ch == 0)
+			drm_plane_enable_fb_damage_clips(&dp->base);
+		nr_planes++;
+	}
+
+	drm_crtc_helper_add(&dk->crtc, &decon_crtc_helper_funcs);
+	ret = drm_crtc_init_with_planes(drm, &dk->crtc, &dk->planes[0].base,
+					NULL, &decon_crtc_funcs, NULL);
+	if (ret)
+		return ret;
+
+	dk->encoder.possible_crtcs = drm_crtc_mask(&dk->crtc);
+	ret = drm_encoder_init(drm, &dk->encoder, &decon_encoder_funcs,
+			       DRM_MODE_ENCODER_DSI, NULL);
+	if (ret)
+		return ret;
 
 	drm_connector_helper_add(&dk->connector, &decon_connector_helper_funcs);
 	ret = drm_connector_init(drm, &dk->connector, &decon_connector_funcs,
@@ -1052,20 +1510,12 @@ static int decon_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	static const u64 decon_modifiers[] = {
-		DECON_AFBC_MODIFIER,
-		DRM_FORMAT_MOD_LINEAR,
-		DRM_FORMAT_MOD_INVALID,
-	};
-
-	ret = drm_simple_display_pipe_init(drm, &dk->pipe, &decon_pipe_funcs,
-					   decon_formats,
-					   ARRAY_SIZE(decon_formats),
-					   decon_modifiers,
-					   &dk->connector);
+	ret = drm_connector_attach_encoder(&dk->connector, &dk->encoder);
 	if (ret)
 		return ret;
-	drm_plane_enable_fb_damage_clips(&dk->pipe.plane);
+
+	dev_info(dev, "initialized %u hardware DECON0 planes (4 AFBC, 2 linear)\n",
+		 nr_planes);
 
 	ret = drm_vblank_init(drm, drm->mode_config.num_crtc);
 	if (ret)
