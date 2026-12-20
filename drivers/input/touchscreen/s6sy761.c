@@ -140,7 +140,13 @@ struct s6sy761_data {
 	bool fod_down;
 	u8 fod_tid;
 	bool in_lpm;
+	bool display_off;
+	bool irq_wake_enabled;
+	struct mutex mode_lock;
 };
+
+static DEFINE_MUTEX(s6sy761_active_lock);
+static struct s6sy761_data *s6sy761_active;
 
 /*
  * We can't simply use i2c_smbus_read_i2c_block_data because we
@@ -513,6 +519,7 @@ static int s6sy761_probe(struct i2c_client *client)
 
 	i2c_set_clientdata(client, sdata);
 	sdata->client = client;
+	mutex_init(&sdata->mode_lock);
 
 	sdata->regulators[S6SY761_REGULATOR_VDD].supply = "vdd";
 	sdata->regulators[S6SY761_REGULATOR_AVDD].supply = "avdd";
@@ -587,11 +594,22 @@ static int s6sy761_probe(struct i2c_client *client)
 	device_init_wakeup(&client->dev, true);
 	pm_runtime_enable(&client->dev);
 
+	mutex_lock(&s6sy761_active_lock);
+	s6sy761_active = sdata;
+	mutex_unlock(&s6sy761_active_lock);
+
 	return 0;
 }
 
 static void s6sy761_remove(struct i2c_client *client)
 {
+	struct s6sy761_data *sdata = i2c_get_clientdata(client);
+
+	mutex_lock(&s6sy761_active_lock);
+	if (s6sy761_active == sdata)
+		s6sy761_active = NULL;
+	mutex_unlock(&s6sy761_active_lock);
+
 	pm_runtime_disable(&client->dev);
 }
 
@@ -645,65 +663,67 @@ static void s6sy761_release_all_fingers(struct s6sy761_data *sdata)
 	}
 }
 
-static int s6sy761_suspend(struct device *dev)
+static int s6sy761_enter_lpm_locked(struct s6sy761_data *sdata)
 {
-	struct s6sy761_data *sdata = dev_get_drvdata(dev);
 	u8 sponge[3] = { 0x00, 0x00, S6SY761_SPONGE_DOUBLETAP_WAKE };
 	int err;
 
-	sdata->in_lpm = false;
+	if (sdata->in_lpm)
+		return 0;
 
-	if (dt2w && device_may_wakeup(dev)) {
-		err = i2c_smbus_write_i2c_block_data(sdata->client,
-						     S6SY761_SPONGE_WRITE_PARAM,
-						     sizeof(sponge), sponge);
-		if (!err)
-			err = i2c_smbus_write_byte(sdata->client,
-						   S6SY761_SPONGE_NOTIFY_PACKET);
-		if (!err)
-			err = s6sy761_set_app_mode(sdata, S6SY761_APP_LOW_POWER);
-		if (!err) {
-			i2c_smbus_write_byte(sdata->client,
-					     S6SY761_CLEAR_EVENT_STACK);
-			s6sy761_release_all_fingers(sdata);
+	err = i2c_smbus_write_i2c_block_data(sdata->client,
+					     S6SY761_SPONGE_WRITE_PARAM,
+					     sizeof(sponge), sponge);
+	if (!err)
+		err = i2c_smbus_write_byte(sdata->client,
+					   S6SY761_SPONGE_NOTIFY_PACKET);
+	if (!err)
+		err = s6sy761_set_app_mode(sdata, S6SY761_APP_LOW_POWER);
+	if (!err) {
+		i2c_smbus_write_byte(sdata->client,
+				     S6SY761_CLEAR_EVENT_STACK);
+		s6sy761_release_all_fingers(sdata);
+		if (!sdata->irq_wake_enabled) {
 			enable_irq_wake(sdata->client->irq);
-			sdata->in_lpm = true;
-			return 0;
+			sdata->irq_wake_enabled = true;
 		}
-		dev_warn(dev, "LPM DT2W enter failed (%d), powering off\n", err);
+		sdata->in_lpm = true;
+		dev_info(&sdata->client->dev, "entered LPM DT2W\n");
+		return 0;
 	}
 
-	s6sy761_power_off(sdata);
-
-	return 0;
+	return err;
 }
 
-static int s6sy761_resume(struct device *dev)
+static int s6sy761_exit_lpm_locked(struct s6sy761_data *sdata)
 {
-	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+	struct device *dev = &sdata->client->dev;
 	int err;
 
-	if (sdata->in_lpm) {
-		sdata->in_lpm = false;
+	if (!sdata->in_lpm)
+		return 0;
+
+	sdata->in_lpm = false;
+	if (sdata->irq_wake_enabled) {
 		disable_irq_wake(sdata->client->irq);
-
-		/* Drain any pending gesture wakeup event before leaving LPM */
-		s6sy761_irq_handler(sdata->client->irq, sdata);
-
-		err = s6sy761_set_app_mode(sdata, S6SY761_APP_NORMAL);
-		if (!err) {
-			mutex_lock(&sdata->input->mutex);
-			if (input_device_enabled(sdata->input))
-				err = i2c_smbus_write_byte(sdata->client,
-							   S6SY761_SENSE_ON);
-			mutex_unlock(&sdata->input->mutex);
-			if (!err)
-				return 0;
-		}
-		dev_warn(dev, "LPM exit failed (%d), power-cycling touch IC\n",
-			 err);
-		s6sy761_power_off(sdata);
+		sdata->irq_wake_enabled = false;
 	}
+
+	err = s6sy761_set_app_mode(sdata, S6SY761_APP_NORMAL);
+	if (!err) {
+		mutex_lock(&sdata->input->mutex);
+		if (input_device_enabled(sdata->input))
+			err = i2c_smbus_write_byte(sdata->client,
+						   S6SY761_SENSE_ON);
+		mutex_unlock(&sdata->input->mutex);
+		if (!err) {
+			dev_info(dev, "exited LPM DT2W\n");
+			return 0;
+		}
+	}
+
+	dev_warn(dev, "LPM exit failed (%d), power-cycling touch IC\n", err);
+	s6sy761_power_off(sdata);
 
 	err = s6sy761_power_on(sdata);
 	if (err)
@@ -715,6 +735,108 @@ static int s6sy761_resume(struct device *dev)
 	if (input_device_enabled(sdata->input))
 		err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
 	mutex_unlock(&sdata->input->mutex);
+
+	return err;
+}
+
+void s6sy761_set_display_power(bool on);
+void s6sy761_set_display_power(bool on)
+{
+	struct s6sy761_data *sdata;
+	int err;
+
+	mutex_lock(&s6sy761_active_lock);
+	sdata = s6sy761_active;
+	if (!sdata) {
+		mutex_unlock(&s6sy761_active_lock);
+		return;
+	}
+
+	mutex_lock(&sdata->mode_lock);
+	sdata->display_off = !on;
+	if (!on) {
+		if (dt2w && device_may_wakeup(&sdata->client->dev)) {
+			err = s6sy761_enter_lpm_locked(sdata);
+			if (err)
+				dev_warn(&sdata->client->dev,
+					 "display-off LPM DT2W enter failed (%d)\n",
+					 err);
+		}
+	} else {
+		err = s6sy761_exit_lpm_locked(sdata);
+		if (err)
+			dev_warn(&sdata->client->dev,
+				 "display-on LPM exit failed (%d)\n", err);
+	}
+	mutex_unlock(&sdata->mode_lock);
+	mutex_unlock(&s6sy761_active_lock);
+}
+EXPORT_SYMBOL_GPL(s6sy761_set_display_power);
+
+static int s6sy761_suspend(struct device *dev)
+{
+	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+	int err;
+
+	mutex_lock(&sdata->mode_lock);
+	if (sdata->in_lpm) {
+		mutex_unlock(&sdata->mode_lock);
+		return 0;
+	}
+
+	if (dt2w && device_may_wakeup(dev)) {
+		err = s6sy761_enter_lpm_locked(sdata);
+		if (!err) {
+			mutex_unlock(&sdata->mode_lock);
+			return 0;
+		}
+		dev_warn(dev, "LPM DT2W enter failed (%d), powering off\n", err);
+	}
+
+	s6sy761_power_off(sdata);
+	mutex_unlock(&sdata->mode_lock);
+
+	return 0;
+}
+
+static int s6sy761_resume(struct device *dev)
+{
+	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+	int err;
+
+	mutex_lock(&sdata->mode_lock);
+	if (sdata->in_lpm) {
+		/* Drain any pending gesture wakeup event while still in LPM */
+		s6sy761_irq_handler(sdata->client->irq, sdata);
+
+		/*
+		 * Keep LPM armed if the display is still off (e.g. background
+		 * wake); decon_pipe_enable() will call s6sy761_set_display_power(true)
+		 * once Android turns the panel on.
+		 */
+		if (sdata->display_off) {
+			mutex_unlock(&sdata->mode_lock);
+			return 0;
+		}
+
+		err = s6sy761_exit_lpm_locked(sdata);
+		mutex_unlock(&sdata->mode_lock);
+		return err;
+	}
+
+	err = s6sy761_power_on(sdata);
+	if (err) {
+		mutex_unlock(&sdata->mode_lock);
+		return err;
+	}
+
+	enable_irq(sdata->client->irq);
+
+	mutex_lock(&sdata->input->mutex);
+	if (input_device_enabled(sdata->input))
+		err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
+	mutex_unlock(&sdata->input->mutex);
+	mutex_unlock(&sdata->mode_lock);
 
 	return err;
 }

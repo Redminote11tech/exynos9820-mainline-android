@@ -283,19 +283,31 @@ static void s6e3ha9_set_aor_locked(struct decon_kms *dk, int level)
 	dsim_dcs_write_locked(dk, key2_off, sizeof(key2_off));
 }
 
+#ifdef CONFIG_TOUCHSCREEN_S6SY761
+extern void s6sy761_set_display_power(bool on);
+#else
+static inline void s6sy761_set_display_power(bool on) {}
+#endif
+
 static int decon_bl_update_status(struct backlight_device *bl)
 {
 	struct decon_kms *dk = bl_get_data(bl);
 	int level = backlight_get_brightness(bl);
+	bool on = (level != 0);
+	bool changed;
 
 	mutex_lock(&dk->dsi_lock);
-	if (level == 0) {
+	changed = (dk->display_on != on);
+	if (!on) {
 		s6e3ha9_set_display_locked(dk, false);
 	} else {
 		s6e3ha9_set_display_locked(dk, true);
 		s6e3ha9_set_aor_locked(dk, level);
 	}
 	mutex_unlock(&dk->dsi_lock);
+
+	if (changed)
+		s6sy761_set_display_power(on);
 	return 0;
 }
 
@@ -447,6 +459,7 @@ static void decon_pipe_enable(struct drm_simple_display_pipe *pipe,
 			s6e3ha9_set_aor_locked(dk, backlight_get_brightness(dk->bl));
 		mutex_unlock(&dk->dsi_lock);
 	}
+	s6sy761_set_display_power(true);
 }
 
 static void decon_pipe_disable(struct drm_simple_display_pipe *pipe)
@@ -463,6 +476,7 @@ static void decon_pipe_disable(struct drm_simple_display_pipe *pipe)
 	wmb();
 	decon_scanout(dk, dk->boot_base, dk->boot_in_con, dk->boot_src_size);
 	decon_trig_kick(dk, 2);
+	s6sy761_set_display_power(false);
 	exynos9820_sleep_defer_ms(2500);
 }
 
