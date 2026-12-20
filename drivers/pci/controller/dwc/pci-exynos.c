@@ -259,7 +259,7 @@ static int exynos_pcie_start_link(struct dw_pcie *pci)
 		dw_pcie_writel_dbi(pci, 0x70 + PCI_EXP_LNKCAP, val);
 		dw_pcie_writel_dbi(pci, 0x40 + PCI_PM_CTRL, 0x0);
 		val = dw_pcie_readl_dbi(pci, 0x70 + PCI_EXP_LNKCTL);
-		val &= ~(PCI_EXP_LNKCTL_ASPMC | PCI_EXP_LNKCTL_CLKREQ_EN);
+		val &= ~PCI_EXP_LNKCTL_ASPMC;
 		dw_pcie_writel_dbi(pci, 0x70 + PCI_EXP_LNKCTL, val | PCI_EXP_LNKCTL_RL);
 		val = dw_pcie_readl_dbi(pci, 0x70 + PCI_EXP_LNKCTL2);
 		val = (val & ~PCI_EXP_LNKCTL2_TLS) | PCI_EXP_LNKCTL2_TLS_2_5GT;
@@ -706,9 +706,9 @@ static int pad_bit = 15;
 module_param(pad_bit, int, 0644);
 MODULE_PARM_DESC(pad_bit, "TOP_OUT bit (10..19) of the FSYS1 pads' retention, -1: find it");
 
-static bool warm_resume;
+static bool warm_resume = true;
 module_param(warm_resume, bool, 0644);
-MODULE_PARM_DESC(warm_resume, "Keep BCM4375 WL_REG_ON high across SYS_SLEEP for warm resume (default: false, clean power-cycle)");
+MODULE_PARM_DESC(warm_resume, "Keep BCM4375 WL_REG_ON high across SYS_SLEEP for warm resume");
 
 static int exynos9820_pcie_link_resume(struct exynos_pcie *ep)
 {
@@ -761,6 +761,8 @@ int exynos9820_pcie_runtime_reset(void)
 		gpiod_set_value_cansleep(ep->wl_reg_on_gpio, 0);
 		ep->wl_powered_off = true;
 	}
+	/* Runtime reset already power-cycles WL_REG_ON; clear any pending request */
+	atomic_set(&exynos9820_pcie_wl_reset_req, 0);
 	exynos9820_pcie_phy_pwrdn(ep);
 	msleep(100);
 	ep->suspended = true;
@@ -818,8 +820,11 @@ static int exynos_pcie_suspend_noirq(struct device *dev)
 		exynos_pcie_writel(pci->elbi_base, 0, PCIE_APP_LTSSM_ENABLE);
 		{
 			bool do_wl_reset = atomic_xchg(&exynos9820_pcie_wl_reset_req, 0) != 0;
+			bool keep_warm = READ_ONCE(warm_resume);
 
-			if (ep->wl_reg_on_gpio && (!READ_ONCE(warm_resume) || do_wl_reset)) {
+			if (ep->wl_reg_on_gpio && (!keep_warm || do_wl_reset)) {
+				dev_info(dev, "exynos9820-pcie: powering off WL_REG_ON (warm_resume=%d wl_reset_req=%d)\n",
+					 keep_warm, do_wl_reset);
 				gpiod_set_value_cansleep(ep->wl_reg_on_gpio, 0);
 				ep->wl_powered_off = true;
 			}

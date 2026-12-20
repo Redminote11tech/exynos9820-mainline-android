@@ -863,9 +863,11 @@ static void brcmf_pcie_disable_aspm(struct pci_dev *pdev)
 	int l1ss;
 	u32 val;
 
-	pcie_capability_clear_word(pdev, PCI_EXP_LNKCTL,
-				   PCI_EXP_LNKCTL_ASPMC |
-				   PCI_EXP_LNKCTL_CLKREQ_EN);
+	/*
+	 * Disable ASPM L0s/L1 and L1SS, but keep PCI_EXP_LNKCTL_CLKREQ_EN
+	 * intact to match downstream Exynos 9820 refclk handshaking.
+	 */
+	pcie_capability_clear_word(pdev, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_ASPMC);
 	l1ss = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_L1SS);
 	if (l1ss) {
 		pci_read_config_dword(pdev, l1ss + PCI_L1SS_CTL1, &val);
@@ -874,6 +876,10 @@ static void brcmf_pcie_disable_aspm(struct pci_dev *pdev)
 			pci_write_config_dword(pdev, l1ss + PCI_L1SS_CTL1, val);
 		}
 	}
+	/* Disable enum reset on subsystem reset (downstream dhdpcie_ssreset_dis_enum_rst) */
+	pci_read_config_dword(pdev, 0x88, &val);
+	if (!(val & BIT(15)))
+		pci_write_config_dword(pdev, 0x88, val | BIT(15));
 }
 
 static void brcmf_pcie_attach(struct brcmf_pciedev_info *devinfo)
@@ -3320,8 +3326,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 				 rptr, wptr, wait_ms);
 			if (rptr != wptr) {
 				brcmf_pcie_bus_console_read(devinfo, true);
-				exynos9820_pcie_request_wl_reset();
-				goto cleanup;
+				goto cleanup_wl_reset;
 			}
 		} else {
 			dev_info(&devinfo->pdev->dev,
@@ -3331,6 +3336,8 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		return 0;
 	}
 
+cleanup_wl_reset:
+	exynos9820_pcie_request_wl_reset();
 cleanup:
 	if (devinfo->irq_allocated && devinfo->irq_disabled) {
 		devinfo->irq_disabled = false;
@@ -3342,6 +3349,14 @@ cleanup:
 	}
 	pdev = devinfo->pdev;
 	brcmf_pcie_remove(pdev);
+
+	/*
+	 * If warm resume failed while WL_REG_ON stayed high, power-cycle
+	 * WL_REG_ON before reprobing so firmware is never reloaded onto an
+	 * un-reset chip (which causes nvram_init without nvram_exit).
+	 */
+	if (did_perst && exynos9820_pcie_runtime_reset() == 0)
+		dev_info(&pdev->dev, "leave_D3: clean WL_REG_ON reset before reprobe\n");
 
 	brcmf_pcie_restore_bars(pdev);
 	err = brcmf_pcie_probe(pdev, NULL);
