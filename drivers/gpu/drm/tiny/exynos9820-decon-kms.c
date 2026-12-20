@@ -688,8 +688,7 @@ static int decon_plane_atomic_check(struct drm_plane *plane,
 
 	if (fb->modifier == DECON_AFBC_MODIFIER) {
 		if (!dp->has_afbc || src_x || src_y ||
-		    !IS_ALIGNED(fb->pitches[0] / 4, 16) ||
-		    !IS_ALIGNED(src_w, 16) || !IS_ALIGNED(src_h, 16))
+		    !IS_ALIGNED(fb->pitches[0] / 4, 16))
 			return -EINVAL;
 	} else if (fb->modifier != DRM_FORMAT_MOD_LINEAR) {
 		return -EINVAL;
@@ -815,7 +814,8 @@ static void decon_crtc_atomic_flush(struct drm_crtc *crtc,
 			     FIELD_PREP(IDMA_IMG_FORMAT, fmt) |
 			     (cfg.afbc ? IDMA_AFBC_EN : 0);
 		cfg.src_offset = (src_y << 16) | src_x;
-		cfg.src_size = (fb->height << 16) | (fb->pitches[0] / 4);
+		cfg.src_size = ((cfg.afbc ? ALIGN(fb->height, 16) : fb->height) << 16) |
+			       (fb->pitches[0] / 4);
 		cfg.img_size = (src_h << 16) | src_w;
 		cfg.dpp_in_con = fb->format->has_alpha ? DPP_ALPHA_SEL : 0;
 		decon_build_win_blend(pst, win, fb->format->has_alpha,
@@ -1442,9 +1442,9 @@ static int decon_probe(struct platform_device *pdev)
 	ret = drmm_mode_config_init(drm);
 	if (ret)
 		return ret;
-	drm->mode_config.min_width = 640;
+	drm->mode_config.min_width = 16;
 	drm->mode_config.max_width = 4096;
-	drm->mode_config.min_height = 480;
+	drm->mode_config.min_height = 16;
 	drm->mode_config.max_height = 4096;
 	drm->mode_config.preferred_depth = 24;
 	drm->mode_config.normalize_zpos = true;
