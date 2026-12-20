@@ -734,7 +734,7 @@ static int decon_plane_atomic_check(struct drm_plane *plane,
 
 	if (is_yuv) {
 		if (!dp->has_yuv || fb->modifier != DRM_FORMAT_MOD_LINEAR ||
-		    (src_x & 1) || (src_y & 1) || (src_w & 1) || (src_h & 1) ||
+		    (src_w & ~1U) < 16 || (src_h & ~1U) < 16 ||
 		    fb->pitches[0] > 0xffff)
 			return -EINVAL;
 		return 0;
@@ -851,9 +851,14 @@ static void decon_crtc_atomic_flush(struct drm_crtc *crtc,
 		if (!pst || pst->crtc != crtc || !pst->fb || !pst->visible)
 			continue;
 
+		struct drm_gem_dma_object *obj0, *obj1;
+
 		fb = pst->fb;
 		win = min_t(unsigned int, pst->normalized_zpos, DECON_NR_WINDOWS - 1);
-		addr = drm_fb_dma_get_gem_addr(fb, pst, 0);
+		obj0 = drm_fb_dma_get_gem_obj(fb, 0);
+		if (!obj0)
+			continue;
+		addr = obj0->dma_addr + fb->offsets[0];
 		fmt = decon_idma_format(fb->format->format);
 		is_yuv = (fb->format->format == DRM_FORMAT_NV12 ||
 			  fb->format->format == DRM_FORMAT_NV21);
@@ -862,6 +867,12 @@ static void decon_crtc_atomic_flush(struct drm_crtc *crtc,
 		src_y = pst->src.y1 >> 16;
 		src_w = drm_rect_width(&pst->src) >> 16;
 		src_h = drm_rect_height(&pst->src) >> 16;
+		if (is_yuv) {
+			src_x &= ~1U;
+			src_y &= ~1U;
+			src_w &= ~1U;
+			src_h &= ~1U;
+		}
 		dst_x = pst->dst.x1;
 		dst_y = pst->dst.y1;
 		dst_w = drm_rect_width(&pst->dst);
@@ -872,7 +883,8 @@ static void decon_crtc_atomic_flush(struct drm_crtc *crtc,
 		cfg.enabled = true;
 		cfg.ch_id = dp->ch_id;
 		cfg.base = lower_32_bits(addr);
-		cfg.base_c = is_yuv ? lower_32_bits(drm_fb_dma_get_gem_addr(fb, pst, 1)) : 0;
+		obj1 = is_yuv ? drm_fb_dma_get_gem_obj(fb, 1) : NULL;
+		cfg.base_c = obj1 ? lower_32_bits(obj1->dma_addr + fb->offsets[1]) : 0;
 		cfg.afbc = (fb->modifier == DECON_AFBC_MODIFIER);
 		cfg.in_con = (dp->default_in_con & ~(IDMA_IMG_FORMAT |
 			      IDMA_ROTATION_MASK | IDMA_AFBC_EN | IDMA_BLOCK_EN)) |
@@ -1544,15 +1556,27 @@ static int decon_probe(struct platform_device *pdev)
 		DRM_FORMAT_MOD_LINEAR,
 		DRM_FORMAT_MOD_INVALID,
 	};
+	/*
+	 * Register planes in capability order so Plane 0 (PRIMARY) is VGRFS
+	 * (AFBC + YUV + SCALER + ROT). drm_hwcomposer assigns the bottom-most
+	 * layer (video SurfaceView or scaled Wallpaper) to Plane 0 first.
+	 */
+	static const unsigned int plane_order[DECON_NR_WINDOWS] = {
+		1, 0, 2, 3, 5, 4
+	};
+	struct drm_plane *primary_plane = NULL;
 	unsigned int nr_planes = 0;
 
-	for (unsigned int ch = 0; ch < DECON_NR_WINDOWS; ch++) {
+	for (unsigned int idx = 0; idx < DECON_NR_WINDOWS; idx++) {
+		unsigned int ch = plane_order[idx];
 		struct decon_plane *dp = &dk->planes[ch];
-		enum drm_plane_type ptype = (ch == 0) ? DRM_PLANE_TYPE_PRIMARY :
-							DRM_PLANE_TYPE_OVERLAY;
+		enum drm_plane_type ptype;
 
 		if (!dp->present)
 			continue;
+
+		ptype = primary_plane ? DRM_PLANE_TYPE_OVERLAY :
+					DRM_PLANE_TYPE_PRIMARY;
 
 		drm_plane_helper_add(&dp->base, &decon_plane_helper_funcs);
 		ret = drm_universal_plane_init(drm, &dp->base, BIT(0),
@@ -1567,7 +1591,7 @@ static int decon_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 
-		drm_plane_create_zpos_property(&dp->base, ch, 0,
+		drm_plane_create_zpos_property(&dp->base, idx, 0,
 					       DECON_NR_WINDOWS - 1);
 		drm_plane_create_alpha_property(&dp->base);
 		drm_plane_create_blend_mode_property(&dp->base,
@@ -1578,13 +1602,15 @@ static int decon_probe(struct platform_device *pdev)
 			DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y |
 			(dp->has_rot ? (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_180 |
 					DRM_MODE_ROTATE_270) : 0));
-		if (ch == 0)
+		if (!primary_plane) {
+			primary_plane = &dp->base;
 			drm_plane_enable_fb_damage_clips(&dp->base);
+		}
 		nr_planes++;
 	}
 
 	drm_crtc_helper_add(&dk->crtc, &decon_crtc_helper_funcs);
-	ret = drm_crtc_init_with_planes(drm, &dk->crtc, &dk->planes[0].base,
+	ret = drm_crtc_init_with_planes(drm, &dk->crtc, primary_plane,
 					NULL, &decon_crtc_funcs, NULL);
 	if (ret)
 		return ret;
