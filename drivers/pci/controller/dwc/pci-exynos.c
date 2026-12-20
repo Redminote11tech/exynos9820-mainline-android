@@ -706,9 +706,9 @@ static int pad_bit = 15;
 module_param(pad_bit, int, 0644);
 MODULE_PARM_DESC(pad_bit, "TOP_OUT bit (10..19) of the FSYS1 pads' retention, -1: find it");
 
-static bool warm_resume = true;
+static bool warm_resume;
 module_param(warm_resume, bool, 0644);
-MODULE_PARM_DESC(warm_resume, "Keep BCM4375 WL_REG_ON high across SYS_SLEEP for warm resume");
+MODULE_PARM_DESC(warm_resume, "Keep BCM4375 WL_REG_ON high across SYS_SLEEP for warm resume (default: false, clean power-cycle)");
 
 static int exynos9820_pcie_link_resume(struct exynos_pcie *ep)
 {
