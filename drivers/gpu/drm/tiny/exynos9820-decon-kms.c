@@ -61,8 +61,13 @@
 #define DECON_NR_WINDOWS		6
 
 /* GF0 IDMA registers */
+#define IDMA_IRQ			0x0004
+#define IDMA_IRQ_AFBC_CONFLICT		BIT(25)
+#define IDMA_IRQ_AFBC_TIMEOUT		BIT(23)
+#define IDMA_IRQ_RECOVERY_START		BIT(22)
 #define IDMA_IN_CON			0x0008
 #define IDMA_IMG_FORMAT			GENMASK(16, 11)
+#define IDMA_AFBC_EN			BIT(7)
 #define IDMA_FMT_ARGB8888		0
 #define IDMA_FMT_ABGR8888		1
 #define IDMA_FMT_XRGB8888		4
@@ -70,6 +75,18 @@
 #define IDMA_SRC_SIZE			0x0010
 #define IDMA_IMG_SIZE			0x0018
 #define IDMA_IN_BASE_ADDR_Y		0x0040
+#define IDMA_IN_BASE_ADDR_C		0x0044
+#define IDMA_RECOVERY_CTRL		0x005c
+#define IDMA_RECOVERY_EN		BIT(0)
+#define IDMA_CFG_ERR_STATE		0x0870
+
+/* DPU_DMA common registers (idma_com = 0x19070000) */
+#define DPU_DMA_RECOVERY_NUM_CTRL	0x0080
+#define DPU_DMA_INIT_RCV_NUM		630000
+
+#define DECON_AFBC_MODIFIER \
+	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | \
+				AFBC_FORMAT_MOD_SPARSE)
 
 /* DSIM0 registers */
 #define DSIM_SWRST			0x0004
@@ -161,6 +178,7 @@ struct decon_kms {
 	u32 cur_base;
 	u32 cur_in_con;
 	u32 cur_src_size;
+	bool cur_afbc;
 
 	/* S-Boot register snapshots for SYS_SLEEP (BLK_DPU power-cycle) restore */
 	bool has_snapshot;
@@ -345,7 +363,7 @@ static void decon_trig_idle(struct decon_kms *dk)
 }
 
 static void decon_scanout(struct decon_kms *dk, u32 base, u32 in_con,
-			  u32 src_size)
+			  u32 src_size, bool afbc)
 {
 	u32 val;
 
@@ -353,15 +371,45 @@ static void decon_scanout(struct decon_kms *dk, u32 base, u32 in_con,
 			       !val, 100, 50000))
 		drm_warn_once(&dk->drm, "shadow update stuck: 0x%08x\n", val);
 
+	if (afbc)
+		in_con |= IDMA_AFBC_EN;
+	else
+		in_con &= ~IDMA_AFBC_EN;
+
 	dk->cur_base = base;
 	dk->cur_in_con = in_con;
 	dk->cur_src_size = src_size;
+	dk->cur_afbc = afbc;
+
+	if (afbc) {
+		if (dk->idma_com)
+			writel(DPU_DMA_INIT_RCV_NUM,
+			       dk->idma_com + DPU_DMA_RECOVERY_NUM_CTRL);
+		writel(IDMA_RECOVERY_EN, dk->idma + IDMA_RECOVERY_CTRL);
+		writel(base, dk->idma + IDMA_IN_BASE_ADDR_C);
+	} else {
+		writel(0, dk->idma + IDMA_RECOVERY_CTRL);
+		writel(0, dk->idma + IDMA_IN_BASE_ADDR_C);
+	}
 
 	writel(in_con, dk->idma + IDMA_IN_CON);
 	writel(src_size, dk->idma + IDMA_SRC_SIZE);
 	writel(base, dk->idma + IDMA_IN_BASE_ADDR_Y);
 	writel(DECON_SHADOW_GLOBAL | BIT(dk->win),
 	       dk->decon + DECON_SHADOW_REG_UPDATE_REQ);
+
+	if (afbc) {
+		u32 idma_irq = readl(dk->idma + IDMA_IRQ);
+
+		if (idma_irq & (IDMA_IRQ_AFBC_CONFLICT | IDMA_IRQ_AFBC_TIMEOUT |
+				IDMA_IRQ_RECOVERY_START)) {
+			drm_warn_once(&dk->drm,
+				      "IDMA_GF0 AFBC error irq=0x%08x cfg_err=0x%08x\n",
+				      idma_irq,
+				      readl(dk->idma + IDMA_CFG_ERR_STATE));
+			writel(idma_irq, dk->idma + IDMA_IRQ);
+		}
+	}
 }
 
 static int decon_pipe_check(struct drm_simple_display_pipe *pipe,
@@ -383,6 +431,13 @@ static int decon_pipe_check(struct drm_simple_display_pipe *pipe,
 	    fb->width < dk->width || fb->height < dk->height ||
 	    fb->pitches[0] % 4 || fb->pitches[0] / 4 > 0xffff)
 		return -EINVAL;
+
+	if (fb->modifier == DECON_AFBC_MODIFIER) {
+		if (!IS_ALIGNED(fb->pitches[0] / 4, 16))
+			return -EINVAL;
+	} else if (fb->modifier != DRM_FORMAT_MOD_LINEAR) {
+		return -EINVAL;
+	}
 
 	return 0;
 }
@@ -420,11 +475,13 @@ static void decon_pipe_update(struct drm_simple_display_pipe *pipe,
 	if (fb && state->visible) {
 		dma_addr_t addr = drm_fb_dma_get_gem_addr(fb, state, 0);
 		u32 fmt = decon_idma_format(fb->format->format);
+		bool afbc = (fb->modifier == DECON_AFBC_MODIFIER);
 
 		decon_scanout(dk, lower_32_bits(addr),
 			      (dk->boot_in_con & ~IDMA_IMG_FORMAT) |
 			      FIELD_PREP(IDMA_IMG_FORMAT, fmt),
-			      (dk->height << 16) | (fb->pitches[0] / 4));
+			      (dk->height << 16) | (fb->pitches[0] / 4),
+			      afbc);
 	}
 	decon_trig_kick(dk, 2);
 
@@ -474,7 +531,7 @@ static void decon_pipe_disable(struct drm_simple_display_pipe *pipe)
 	}
 	memset(dk->boot_fb, 0, (size_t)dk->width * dk->height * 4);
 	wmb();
-	decon_scanout(dk, dk->boot_base, dk->boot_in_con, dk->boot_src_size);
+	decon_scanout(dk, dk->boot_base, dk->boot_in_con, dk->boot_src_size, false);
 	decon_trig_kick(dk, 2);
 	s6sy761_set_display_power(false);
 	exynos9820_sleep_defer_ms(2500);
@@ -853,6 +910,16 @@ static void decon_restore_cold(struct decon_kms *dk)
 		writel(dk->saved_dpp_gf0[i].val, dk->dpp_gf0 + dk->saved_dpp_gf0[i].off);
 	for (i = 0; i < dk->nr_saved_idma; i++)
 		writel(dk->saved_idma[i].val, dk->idma + dk->saved_idma[i].off);
+	if (dk->cur_afbc) {
+		if (dk->idma_com)
+			writel(DPU_DMA_INIT_RCV_NUM,
+			       dk->idma_com + DPU_DMA_RECOVERY_NUM_CTRL);
+		writel(IDMA_RECOVERY_EN, dk->idma + IDMA_RECOVERY_CTRL);
+		writel(dk->cur_base, dk->idma + IDMA_IN_BASE_ADDR_C);
+	} else {
+		writel(0, dk->idma + IDMA_RECOVERY_CTRL);
+		writel(0, dk->idma + IDMA_IN_BASE_ADDR_C);
+	}
 	writel(dk->cur_in_con, dk->idma + IDMA_IN_CON);
 	writel(dk->cur_src_size, dk->idma + IDMA_SRC_SIZE);
 	writel(dk->cur_base, dk->idma + IDMA_IN_BASE_ADDR_Y);
@@ -985,9 +1052,16 @@ static int decon_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	static const u64 decon_modifiers[] = {
+		DECON_AFBC_MODIFIER,
+		DRM_FORMAT_MOD_LINEAR,
+		DRM_FORMAT_MOD_INVALID,
+	};
+
 	ret = drm_simple_display_pipe_init(drm, &dk->pipe, &decon_pipe_funcs,
 					   decon_formats,
-					   ARRAY_SIZE(decon_formats), NULL,
+					   ARRAY_SIZE(decon_formats),
+					   decon_modifiers,
 					   &dk->connector);
 	if (ret)
 		return ret;

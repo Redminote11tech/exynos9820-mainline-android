@@ -269,7 +269,17 @@ static bool drm_simple_kms_format_mod_supported(struct drm_plane *plane,
 						uint32_t format,
 						uint64_t modifier)
 {
-	return modifier == DRM_FORMAT_MOD_LINEAR;
+	unsigned int i;
+
+	if (modifier == DRM_FORMAT_MOD_LINEAR)
+		return true;
+
+	for (i = 0; i < plane->modifier_count; i++) {
+		if (plane->modifiers[i] == modifier)
+			return true;
+	}
+
+	return false;
 }
 
 static const struct drm_plane_helper_funcs drm_simple_kms_plane_helper_funcs = {
